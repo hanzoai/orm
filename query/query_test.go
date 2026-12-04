@@ -5,10 +5,10 @@ import (
 	"reflect"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 
-	"github.com/hanzoai/dbx"
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/dbx"
+	"hanzo.ai/orm/query"
 )
 
 // TestAliasIdentity verifies the re-exported types are identity aliases of

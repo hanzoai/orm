@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/orm/db"
+	"hanzo.ai/orm/db"
 	"github.com/hanzoai/replicate"
 	"github.com/luxfi/age"
 )

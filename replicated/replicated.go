@@ -44,7 +44,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/hanzoai/orm/db"
+	"hanzo.ai/orm/db"
 	"github.com/hanzoai/replicate"
 	_ "github.com/hanzoai/replicate/file" // file:// — a mounted volume, and tests
 	_ "github.com/hanzoai/replicate/s3"   // s3:// — production

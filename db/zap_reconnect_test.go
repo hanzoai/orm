@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 )
 
 // trackedListener remembers the connections it accepts, so a test can end them

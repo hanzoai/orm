@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/hanzo-ds/go/lib/driver"
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 // Conn is the implementation of the analytics plane the relational plane

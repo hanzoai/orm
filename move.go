@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 // Move copies entities from one store to another.

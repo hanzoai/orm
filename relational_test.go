@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/pgtest"
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/pgtest"
+	"hanzo.ai/orm/query"
 )
 
 // The relational plane is one contract on two backends. Every test that reads

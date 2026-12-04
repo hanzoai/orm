@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/hanzoai/orm/names"
+	"hanzo.ai/orm/names"
 )
 
 // Engine is the xorm-compatible entrypoint.

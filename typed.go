@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm/query"
 )
 
 // ErrNilDB is returned by terminators when the Typed[T] was constructed

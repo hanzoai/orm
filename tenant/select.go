@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm/query"
 )
 
 // Query reads rows into T, a struct whose fields map to columns by their `db`

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 type indexedAccount struct {

@@ -6,9 +6,9 @@ import (
 	"sync"
 	"testing"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 	"github.com/valyala/fasthttp"
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 )
 
 // kvStore is an in-memory Valkey stand-in that speaks the exact ZAP-KV wire

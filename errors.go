@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"errors"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 var (

@@ -1,6 +1,6 @@
 // Package query re-exports the SQL AST primitives from hanzoai/dbx under the
 // canonical orm namespace. Consumers of hanzoai/orm should import
-// "github.com/hanzoai/orm/query" and never import hanzoai/dbx directly.
+// "hanzo.ai/orm/query" and never import hanzoai/dbx directly.
 //
 // All re-exports are identity type aliases (type X = dbx.X) and thin var
 // bindings to dbx package functions. Values produced by this package are
@@ -13,7 +13,7 @@
 // on top of this package for type-safe result binding.
 package query
 
-import "github.com/hanzoai/dbx"
+import "hanzo.ai/dbx"
 
 // Core SQL AST and execution types.
 // These are identity aliases — values are passed through unchanged.

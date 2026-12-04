@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/orm/dialect"
-	_ "github.com/hanzoai/sqlite"
+	"hanzo.ai/orm/dialect"
+	_ "hanzo.ai/sqlite"
 )
 
 func TestFor(t *testing.T) {

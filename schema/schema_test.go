@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/schema"
-	"github.com/hanzoai/orm/tenant"
-	_ "github.com/hanzoai/sqlite"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/schema"
+	"hanzo.ai/orm/tenant"
+	_ "hanzo.ai/sqlite"
 )
 
 func TestGlobalRegistryCompletenessAndDeterminism(t *testing.T) {

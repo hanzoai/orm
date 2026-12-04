@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 // isSerializationFailure reports whether err is a transient storage error that

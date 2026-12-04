@@ -3,7 +3,7 @@ package engine
 import (
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 )
 
 // TestNewEngineOpensTheCallersDriver proves the engine opens the name it was

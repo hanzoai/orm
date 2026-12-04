@@ -9,10 +9,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 
-	"github.com/hanzoai/orm/pgtest"
-	"github.com/hanzoai/orm/tenant"
+	"hanzo.ai/orm/pgtest"
+	"hanzo.ai/orm/tenant"
 )
 
 // The suite runs once per backend. PostgreSQL is a real server started for this

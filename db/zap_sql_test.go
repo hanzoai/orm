@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 )
 
 // hanzo/sql runs these statements itself, so they have to be PostgreSQL. The

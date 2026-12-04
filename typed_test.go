@@ -6,10 +6,10 @@ import (
 	"errors"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/query"
 )
 
 // typedUser is the row shape for Typed[T] round-trip tests. Fields are

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/orm/names"
+	"hanzo.ai/orm/names"
 )
 
 // ColumnMeta holds metadata for a single column.

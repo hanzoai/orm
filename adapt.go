@@ -3,7 +3,7 @@ package orm
 import (
 	"database/sql"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 // AdaptSQL layers the ORM over an already-open *sql.DB the CALLER owns, returning
