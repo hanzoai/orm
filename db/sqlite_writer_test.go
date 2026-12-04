@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/sqlite"
 )
 
 // Two processes, one file, no lost write.

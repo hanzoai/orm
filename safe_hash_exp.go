@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm/query"
 )
 
 // keyRegex is the allowed charset for a column identifier used as a

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/sqlite"
 )
 
 // How a caller gets raw SQL on a tenant's database: it opens the *sql.DB

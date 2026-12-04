@@ -48,9 +48,9 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/hanzoai/orm/dialect"
-	"github.com/hanzoai/orm/query"
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/orm/dialect"
+	"hanzo.ai/orm/query"
+	"hanzo.ai/sqlite"
 )
 
 // Column is the tenant column every table carries first.

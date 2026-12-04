@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 type intgUser struct {

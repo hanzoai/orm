@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hanzoai/orm/tenant"
+	"hanzo.ai/orm/tenant"
 )
 
 // SQLDialect selects the target relational SQL dialect.

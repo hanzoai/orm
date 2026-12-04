@@ -27,7 +27,7 @@ import (
 	// SILENTLY IGNORED by modernc (the !cgo backend all CGO=0 auth services run)
 	// → busy_timeout=0 + journal_mode=DELETE → immediate SQLITE_BUSY under
 	// concurrent writers. PragmaDSN applies busy_timeout+WAL on both backends.
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/sqlite"
 )
 
 // SQLiteDBConfig holds configuration for a SQLite database.

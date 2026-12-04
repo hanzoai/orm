@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/sqlite"
+	"hanzo.ai/sqlite"
 )
 
 // TestConfigPragmasApply proves the SQLite open path applies busy_timeout + WAL +

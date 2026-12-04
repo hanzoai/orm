@@ -29,7 +29,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 )
 
 // ZapBackend selects which ZAP-native backend to connect to.

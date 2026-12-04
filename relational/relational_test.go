@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/orm/relational"
-	_ "github.com/hanzoai/sqlite"
+	"hanzo.ai/orm/relational"
+	_ "hanzo.ai/sqlite"
 )
 
 type row struct {

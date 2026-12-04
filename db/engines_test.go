@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/orm/pgtest"
+	"hanzo.ai/orm/pgtest"
 )
 
 // The entity contract holds on two engines, and a suite that says so has to have run

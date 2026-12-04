@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm/query"
 )
 
 // Cond is a condition on rows. The set is closed — only the constructors in

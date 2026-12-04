@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/query"
 )
 
 type userSummary struct {

@@ -11,10 +11,10 @@ import (
 	"sync"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/query"
 )
 
 // TestCountDoesNotMutateQuery guards P6-C1.

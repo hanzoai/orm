@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/hanzoai/orm/query"
+	"hanzo.ai/orm/query"
 )
 
 // Row is a row as column → value, for writes that name their columns

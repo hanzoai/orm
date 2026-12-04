@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/orm"
-	"github.com/hanzoai/orm/pgtest"
+	"hanzo.ai/orm"
+	"hanzo.ai/orm/pgtest"
 )
 
 var adaptSchemas atomic.Int64

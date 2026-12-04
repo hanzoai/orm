@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	_ "github.com/hanzoai/sqlite"
+	_ "hanzo.ai/sqlite"
 )
 
 // TestAdaptSQL_RootWrapsConn: the root orm.DB works over a caller-owned *sql.DB,

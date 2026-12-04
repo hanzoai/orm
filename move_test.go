@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	ormdb "github.com/hanzoai/orm/db"
+	ormdb "hanzo.ai/orm/db"
 )
 
 func openAt(t *testing.T, name string) DB {

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/orm/names"
+	"hanzo.ai/orm/names"
 )
 
 type TestUser struct {

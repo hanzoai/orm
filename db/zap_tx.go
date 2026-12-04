@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 )
 
 // zap_tx.go is what makes hanzo/sql a store several processes can share: a
