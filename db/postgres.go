@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hanzo.ai/orm/pool"
 )
 
 // postgres.go is the entity store on PostgreSQL: the `_entities` document table of
@@ -60,22 +62,69 @@ type runner interface {
 type PostgresDB struct {
 	conn *sql.DB
 
+	// schema is optional; when non-empty, PostgresDB operates over a shared
+	// *sql.DB pool by qualifying every table reference with "<schema>"."_entities"
+	// and scoping migration DDL via transaction-local SET LOCAL search_path.
+	schema       string
+	quotedSchema string
+	entitiesTbl  string
+
 	// indexMu serializes Index; indexed is kind → JSON paths that have an index,
 	// replaced whole on every change so statements read it without a lock.
 	indexMu sync.Mutex
 	indexed atomic.Pointer[map[string]map[string]bool]
 }
 
+// AdaptSQLDBSchema layers the ORM's PostgreSQL record model over a shared *sql.DB
+// pool, isolating all reads, writes, transactions, and DDL to the validated schema
+// without requiring a dedicated per-schema *sql.DB pool or connection-level search_path.
+//
+// schema is validated fail-closed via pool.ValidateSchema. Close on the returned
+// DB is a no-op because the shared pool belongs to the caller.
+func AdaptSQLDBSchema(conn *sql.DB, schema string) (DB, error) {
+	if conn == nil {
+		return nil, errors.New("db: AdaptSQLDBSchema requires a non-nil *sql.DB")
+	}
+	if !onPostgres(conn) {
+		return nil, errors.New("db: AdaptSQLDBSchema requires a PostgreSQL (pgx) *sql.DB pool")
+	}
+	return adaptPostgresSchema(conn, schema)
+}
+
 // adaptPostgres layers the record model over conn and makes its table. The table
 // is made in one transaction that holds the schema's migration lock, so two
 // replicas opening one store at once do not run its DDL against each other.
 func adaptPostgres(conn *sql.DB) (*PostgresDB, error) {
-	db := &PostgresDB{conn: conn}
-	db.indexed.Store(&map[string]map[string]bool{})
-	if err := db.initSchema(context.Background()); err != nil {
+	return adaptPostgresSchema(conn, "")
+}
+
+func adaptPostgresSchema(conn *sql.DB, schema string) (*PostgresDB, error) {
+	pdb := &PostgresDB{conn: conn, entitiesTbl: "_entities"}
+	if schema != "" {
+		quoted, err := pool.QuoteSchema(schema)
+		if err != nil {
+			return nil, fmt.Errorf("db: invalid schema: %w", err)
+		}
+		tbl, err := pool.QualifyTable(schema, "_entities")
+		if err != nil {
+			return nil, fmt.Errorf("db: qualify table: %w", err)
+		}
+		pdb.schema = schema
+		pdb.quotedSchema = quoted
+		pdb.entitiesTbl = tbl
+	}
+	pdb.indexed.Store(&map[string]map[string]bool{})
+	if err := pdb.initSchema(context.Background()); err != nil {
 		return nil, fmt.Errorf("db: AdaptSQLDB init schema: %w", err)
 	}
-	return db, nil
+	return pdb, nil
+}
+
+func (db *PostgresDB) table() string {
+	if db.entitiesTbl != "" {
+		return db.entitiesTbl
+	}
+	return "_entities"
 }
 
 // The two advisory locks of a store, one pair per schema. A schema is a store, so
@@ -124,13 +173,19 @@ func (db *PostgresDB) initSchema(ctx context.Context) error {
 }
 
 // locked runs fn in one transaction that holds lock, an advisory lock expression
-// above. The lock is the transaction's own and goes with its commit or rollback.
+// above. When schema is set, transaction-local SET LOCAL search_path scopes DDL
+// and current_schema() safely without mutating pooled session state.
 func (db *PostgresDB) locked(ctx context.Context, lock string, fn func(tx *sql.Tx) error) error {
 	tx, err := db.conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if db.quotedSchema != "" {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = `+db.quotedSchema); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `SELECT `+lock); err != nil {
 		return err
 	}
@@ -178,7 +233,7 @@ func (db *PostgresDB) get(ctx context.Context, r runner, key Key, dst any, lock 
 	}
 	var data []byte
 	if err := r.QueryRowContext(ctx,
-		`SELECT data FROM _entities WHERE id = $1 AND kind = $2 AND NOT deleted`+lock,
+		`SELECT data FROM `+db.table()+` WHERE id = $1 AND kind = $2 AND NOT deleted`+lock,
 		key.Encode(), key.Kind()).Scan(&data); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoSuchEntity
@@ -188,22 +243,19 @@ func (db *PostgresDB) get(ctx context.Context, r runner, key Key, dst any, lock 
 	return json.Unmarshal(data, dst)
 }
 
-// pgPutSQL writes an entity at its key, and the rule is sqlite.go's putSQL: a put
-// makes its row live, under the same kind guard, because the id column is a bare
-// primary key and a row of another kind may hold this id.
-const pgPutSQL = `
-	INSERT INTO _entities (id, kind, parent_id, data, updated_at)
+func (db *PostgresDB) putSQL() string {
+	return `
+	INSERT INTO ` + db.table() + ` AS _entities (id, kind, parent_id, data, updated_at)
 	VALUES ($1, $2, $3, $4::jsonb, now())
 	ON CONFLICT (id) DO UPDATE SET
 		data = excluded.data,
 		updated_at = now(),
 		deleted = CASE WHEN _entities.kind = excluded.kind THEN false ELSE _entities.deleted END`
+}
 
-// pgCreateIfAbsentSQL is sqlite.go's createIfAbsentSQL: first writer wins, a
-// same-kind tombstone is resurrected, a live row is left as it was. RETURNING is
-// the created signal.
-const pgCreateIfAbsentSQL = `
-	INSERT INTO _entities (id, kind, parent_id, data, created_at, updated_at, deleted)
+func (db *PostgresDB) createIfAbsentSQL() string {
+	return `
+	INSERT INTO ` + db.table() + ` AS _entities (id, kind, parent_id, data, created_at, updated_at, deleted)
 	VALUES ($1, $2, $3, $4::jsonb, now(), now(), false)
 	ON CONFLICT (id) DO UPDATE SET
 		parent_id = excluded.parent_id,
@@ -213,10 +265,13 @@ const pgCreateIfAbsentSQL = `
 		deleted = false
 	WHERE _entities.deleted AND _entities.kind = excluded.kind
 	RETURNING id`
+}
 
-const pgDeleteSQL = `UPDATE _entities SET deleted = true, updated_at = now() WHERE id = $1 AND kind = $2`
+func (db *PostgresDB) deleteSQL() string {
+	return `UPDATE ` + db.table() + ` SET deleted = true, updated_at = now() WHERE id = $1 AND kind = $2`
+}
 
-// putArgs marshals src for pgPutSQL.
+// putArgs marshals src for putSQL.
 func putArgs(key Key, src any) ([]any, error) {
 	data, err := json.Marshal(src)
 	if err != nil {
@@ -242,7 +297,7 @@ func (db *PostgresDB) put(ctx context.Context, r runner, key Key, src any) (Key,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.ExecContext(ctx, pgPutSQL, args...); err != nil {
+	if _, err := r.ExecContext(ctx, db.putSQL(), args...); err != nil {
 		return nil, err
 	}
 	return key, nil
@@ -258,13 +313,27 @@ func (db *PostgresDB) createIfAbsent(ctx context.Context, r runner, key Key, src
 		return false, err
 	}
 	args[3] = string(args[3].([]byte))
-	created, err := createIfAbsentRow(r.QueryRowContext(ctx, pgCreateIfAbsentSQL, args...))
+	created, err := createIfAbsentRow(r.QueryRowContext(ctx, db.createIfAbsentSQL(), args...))
 	if err != nil || created {
 		return created, err
 	}
 	// No row written: a same-kind live row (created=false), or a row of another
 	// kind squatting the id, which is surfaced loudly.
-	return false, checkKindMatch(ctx, r, id, key.Kind())
+	return false, db.checkKindMatch(ctx, r, id, key.Kind())
+}
+
+func (db *PostgresDB) checkKindMatch(ctx context.Context, q rowQuerier, id, kind string) error {
+	var existing string
+	switch err := q.QueryRowContext(ctx, `SELECT kind FROM `+db.table()+` WHERE id = $1`, id).Scan(&existing); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	case existing != kind:
+		return fmt.Errorf("%w: id %q is held by kind %q, not %q", ErrKindMismatch, id, existing, kind)
+	default:
+		return nil
+	}
 }
 
 func (db *PostgresDB) Delete(ctx context.Context, key Key) error {
@@ -275,7 +344,7 @@ func (db *PostgresDB) del(ctx context.Context, r runner, key Key) error {
 	if key == nil {
 		return ErrInvalidKey
 	}
-	_, err := r.ExecContext(ctx, pgDeleteSQL, key.Encode(), key.Kind())
+	_, err := r.ExecContext(ctx, db.deleteSQL(), key.Encode(), key.Kind())
 	return err
 }
 
@@ -293,7 +362,7 @@ func (db *PostgresDB) GetMulti(ctx context.Context, keys []Key, dst any) error {
 	}
 
 	rows, err := db.conn.QueryContext(ctx,
-		`SELECT id, data FROM _entities WHERE (id, kind) IN (`+strings.Join(pairs, ", ")+`) AND NOT deleted`,
+		`SELECT id, data FROM `+db.table()+` WHERE (id, kind) IN (`+strings.Join(pairs, ", ")+`) AND NOT deleted`,
 		args...)
 	if err != nil {
 		return err
@@ -422,8 +491,14 @@ func (db *PostgresDB) RunInTransaction(ctx context.Context, fn func(tx Transacti
 	}
 	defer func() { _ = tx.Rollback() }()
 	if lock {
-		if _, err := tx.ExecContext(ctx, `SELECT `+writeLock); err != nil {
-			return serialization(err)
+		if db.schema != "" {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, db.schema+":write"); err != nil {
+				return serialization(err)
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `SELECT `+writeLock); err != nil {
+				return serialization(err)
+			}
 		}
 	}
 	if err := fn(&pgTransaction{db: db, tx: tx, ctx: ctx}); err != nil {
@@ -649,7 +724,7 @@ func (q *pgQuery) First(ctx context.Context, dst any) (Key, error) {
 func (q *pgQuery) Count(ctx context.Context) (int, error) {
 	where, args := q.buildWhere()
 	var count int
-	err := q.run.QueryRowContext(ctx, `SELECT COUNT(*) FROM _entities WHERE `+where, args...).Scan(&count)
+	err := q.run.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+q.db.table()+` WHERE `+where, args...).Scan(&count)
 	return count, err
 }
 
@@ -675,7 +750,7 @@ func (q *pgQuery) Avg(ctx context.Context, field string) (float64, int, error) {
 func (q *pgQuery) reduce(ctx context.Context, field string) (float64, int, error) {
 	where, args := q.buildWhere()
 	num := jsonNumber(field)
-	query := fmt.Sprintf(`SELECT COALESCE(SUM(%s), 0), COUNT(%s) FROM _entities WHERE %s`, num, num, where)
+	query := fmt.Sprintf(`SELECT COALESCE(SUM(%s), 0), COUNT(%s) FROM %s WHERE %s`, num, num, q.db.table(), where)
 
 	var total float64
 	var n int
@@ -688,7 +763,7 @@ func (q *pgQuery) reduce(ctx context.Context, field string) (float64, int, error
 func (q *pgQuery) Keys(ctx context.Context) ([]Key, error) {
 	where, args := q.buildWhere()
 	rows, err := q.run.QueryContext(ctx,
-		`SELECT id FROM _entities WHERE `+where+q.buildOrderBy()+q.buildLimitOffset(), args...)
+		`SELECT id FROM `+q.db.table()+` WHERE `+where+q.buildOrderBy()+q.buildLimitOffset(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +792,7 @@ func (q *pgQuery) buildSQL() (string, []any) {
 	if q.distinct {
 		sel = "DISTINCT " + sel
 	}
-	return `SELECT ` + sel + ` FROM _entities WHERE ` + where + q.buildOrderBy() + q.buildLimitOffset(), args
+	return `SELECT ` + sel + ` FROM ` + q.db.table() + ` WHERE ` + where + q.buildOrderBy() + q.buildLimitOffset(), args
 }
 
 // buildWhere is the WHERE clause of every statement over q and its arguments. It
