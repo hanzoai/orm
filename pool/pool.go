@@ -106,6 +106,24 @@ type Config struct {
 	// via driver.ErrBadConn rather than reused.
 	SessionReset func(ctx context.Context, conn *sql.Conn) error
 
+	// TenantAuthorizer authorizes tenant/schema access BEFORE acquiring any
+	// semaphore slot or physical DB connection. Returning a non-nil error fails
+	// closed with ErrUnauthorizedTenant and zero DB connections acquired.
+	// May optionally return a least-privilege PostgreSQL role in
+	// TenantAuthDecision.Role to enforce via `SET LOCAL ROLE`.
+	TenantAuthorizer TenantAuthorizer
+
+	// RoleResolver optionally resolves a least-privilege PostgreSQL role name
+	// for `SET LOCAL ROLE "<role>"` inside WithTenantTx / WithSchemaTx.
+	// If both TenantAuthorizer and RoleResolver return non-empty roles that
+	// differ, WithTenantTx fails closed with ErrUnauthorizedTenant.
+	RoleResolver RoleResolver
+
+	// RequireRole fails closed with ErrUnauthorizedTenant in WithTenantTx /
+	// WithSchemaTx whenever no PostgreSQL role is resolved from TenantAuthorizer
+	// or RoleResolver, preventing silent fallback to search_path-only isolation.
+	RequireRole bool
+
 	// Open lazily creates a *sql.DB for key. It MUST NOT eagerly ping or hold
 	// connections open on construction; database/sql establishes connections
 	// lazily on first query. Required.
@@ -211,6 +229,8 @@ type PoolMetrics struct {
 	SessionResets       int64                   `json:"session_resets"`
 	SessionResetErrors  int64                   `json:"session_reset_errors"`
 	DirtyConnsEvicted   int64                   `json:"dirty_conns_evicted"`
+	AuthzRejects        int64                   `json:"authz_rejects"`
+	RoleSwitches        int64                   `json:"role_switches"`
 	ActiveTenants       []TenantFairnessMetrics `json:"active_tenants,omitempty"`
 	LastUsed            time.Time               `json:"last_used"`
 }
@@ -239,6 +259,8 @@ type RegistryMetrics struct {
 	TotalSessionResets       int64         `json:"total_session_resets"`
 	TotalSessionResetErrors  int64         `json:"total_session_reset_errors"`
 	TotalDirtyConnsEvicted   int64         `json:"total_dirty_conns_evicted"`
+	TotalAuthzRejects        int64         `json:"total_authz_rejects"`
+	TotalRoleSwitches        int64         `json:"total_role_switches"`
 	Pools                    []PoolMetrics `json:"pools"`
 }
 
@@ -251,7 +273,8 @@ type Registry struct {
 	pending map[Key]*dialState
 	closed  bool
 
-	evicted atomic.Int64
+	evicted            atomic.Int64
+	orphanAuthzRejects atomic.Int64
 }
 
 type dialState struct {
@@ -339,24 +362,55 @@ func (r *Registry) Get(key Key) (*ManagedPool, error) {
 }
 
 // WithTenantTx runs fn inside a transaction on key's shared pool strictly
-// scoped to tenant/schema with transaction-local `SET LOCAL search_path =
-// "<validated_schema>", pg_temp` AND full post-transaction session hygiene
-// (`DISCARD ALL` + driver statement-cache reset) on the pinned connection.
+// scoped to tenant/schema with pre-acquire authorization, optional
+// transaction-local `SET LOCAL ROLE "<validated_role>"`, transaction-local
+// `SET LOCAL search_path = "<validated_schema>", pg_temp`, AND full
+// post-transaction session hygiene (`RESET ROLE` + `DISCARD ALL` + driver
+// statement-cache reset) on the pinned connection.
+//
+// Authorization (TenantAuthorizer, RoleResolver, RequireRole, QuoteSchema,
+// QuoteRole) is enforced fail-closed BEFORE any pool is opened or any database
+// connection is acquired.
 //
 // If the context is cancelled, the callback panics, rollback fails, or session
 // reset fails, the physical connection is evicted via driver.ErrBadConn rather
 // than returned to the shared pool.
 func (r *Registry) WithTenantTx(ctx context.Context, key Key, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+	if fn == nil {
+		return errors.New("pool: WithTenantTx requires non-nil callback")
+	}
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	quotedSchema, quotedRole, authzFailed, err := authorizeTenantTx(ctx, key, r.cfg, tenant, schema)
+	if err != nil {
+		if authzFailed {
+			r.recordAuthzReject(key)
+		}
+		return err
+	}
 	p, err := r.Get(key)
 	if err != nil {
 		return err
 	}
-	return p.WithTenantTx(ctx, tenant, schema, opts, fn)
+	return p.withTenantTxAuthorized(ctx, tenant, schema, quotedSchema, quotedRole, opts, fn)
+}
+
+func (r *Registry) recordAuthzReject(key Key) {
+	r.mu.RLock()
+	p := r.pools[key]
+	r.mu.RUnlock()
+	if p != nil {
+		p.authzRejects.Add(1)
+		return
+	}
+	r.orphanAuthzRejects.Add(1)
 }
 
 // WithSchemaTx runs fn inside a transaction on key's shared pool with
-// transaction-local `SET LOCAL search_path = "<validated_schema>", pg_temp` and
-// post-transaction session hygiene. Equivalent to WithTenantTx.
+// pre-acquire authorization, optional `SET LOCAL ROLE`, transaction-local
+// `SET LOCAL search_path = "<validated_schema>", pg_temp`, and post-transaction
+// session hygiene. Equivalent to WithTenantTx.
 func (r *Registry) WithSchemaTx(ctx context.Context, key Key, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
 	return r.WithTenantTx(ctx, key, tenant, schema, opts, fn)
 }
@@ -418,9 +472,10 @@ func (r *Registry) Metrics() RegistryMetrics {
 	r.mu.RUnlock()
 
 	out := RegistryMetrics{
-		PoolsOpen:    len(pools),
-		PoolsEvicted: r.evicted.Load(),
-		Pools:        make([]PoolMetrics, 0, len(pools)),
+		PoolsOpen:         len(pools),
+		PoolsEvicted:      r.evicted.Load(),
+		TotalAuthzRejects: r.orphanAuthzRejects.Load(),
+		Pools:             make([]PoolMetrics, 0, len(pools)),
 	}
 	for _, p := range pools {
 		pm := p.Metrics()
@@ -443,6 +498,8 @@ func (r *Registry) Metrics() RegistryMetrics {
 		out.TotalSessionResets += pm.SessionResets
 		out.TotalSessionResetErrors += pm.SessionResetErrors
 		out.TotalDirtyConnsEvicted += pm.DirtyConnsEvicted
+		out.TotalAuthzRejects += pm.AuthzRejects
+		out.TotalRoleSwitches += pm.RoleSwitches
 	}
 	sort.Slice(out.Pools, func(i, j int) bool {
 		return out.Pools[i].Key.String() < out.Pools[j].Key.String()
@@ -528,6 +585,8 @@ type ManagedPool struct {
 	sessionResets      atomic.Int64
 	sessionResetErrors atomic.Int64
 	dirtyConnsEvicted  atomic.Int64
+	authzRejects       atomic.Int64
+	roleSwitches       atomic.Int64
 }
 
 type tenantSlot struct {
@@ -651,7 +710,24 @@ func (l *Lease) Release() {
 // Acquire obtains a fairness-bounded, backpressure-checked, leak-tracked Lease.
 // tenant identifies the fairness bucket (e.g., org ID or schema); empty disables
 // per-tenant fairness for system/admin operations.
+//
+// If Config.TenantAuthorizer is configured, authorization is enforced fail-closed
+// BEFORE acquiring any semaphore slot or touching the underlying *sql.DB.
 func (p *ManagedPool) Acquire(ctx context.Context, tenant, schema string) (*Lease, error) {
+	if p.closed.Load() {
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := authorizeAcquire(ctx, p.key, p.cfg, tenant, schema); err != nil {
+		p.authzRejects.Add(1)
+		return nil, err
+	}
+	return p.acquireAuthorized(ctx, tenant, schema)
+}
+
+func (p *ManagedPool) acquireAuthorized(ctx context.Context, tenant, schema string) (*Lease, error) {
 	if p.closed.Load() {
 		return nil, ErrClosed
 	}
@@ -772,31 +848,45 @@ func (p *ManagedPool) recordAcquireWait(start time.Time) {
 // WithTenantTx runs fn inside a transaction strictly scoped to tenant/schema on
 // a pinned connection from the shared pool.
 //
-// Isolation and hygiene guarantees:
-//  1. Fail-closed schema validation via QuoteSchema before touching the pool.
+// Isolation, authorization, and hygiene guarantees:
+//  1. Fail-closed schema validation (QuoteSchema), tenant authorization
+//     (TenantAuthorizer), role resolution (RoleResolver / RequireRole), and
+//     role validation (QuoteRole) BEFORE touching any pool slot or DB connection.
 //  2. Bounded per-tenant fairness, waiter backpressure, and leak tracking.
-//  3. Transaction-local `SET LOCAL search_path = "<schema>", pg_temp`, placing
+//  3. Optional transaction-local `SET LOCAL ROLE "<role>"` enforcing database-
+//     level RBAC against cross-schema reads/writes (even explicit schema-
+//     qualified queries like `SELECT * FROM other_tenant.secrets`), proving
+//     `search_path` alone is never treated as the authorization boundary.
+//  4. Transaction-local `SET LOCAL search_path = "<schema>", pg_temp`, placing
 //     pg_temp last so temporary objects can never shadow tenant schema tables.
-//  4. Full post-transaction session hygiene on the pinned *sql.Conn before
-//     returning it to *sql.DB (`DISCARD ALL` + pgx statement-cache reset),
-//     preventing temp tables, session GUCs, listeners, advisory locks, and
-//     prepared statements from leaking across tenants.
-//  5. Fail-closed dirty connection eviction: if ctx is cancelled/timed out, fn
-//     panics, rollback fails, or session reset fails, the physical connection is
-//     poisoned via driver.ErrBadConn and closed instead of reused.
+//  5. Full post-transaction session hygiene on the pinned *sql.Conn before
+//     returning it to *sql.DB (`RESET ROLE` + `DISCARD ALL` + pgx statement-
+//     cache reset), preventing roles, temp tables, session GUCs, listeners,
+//     advisory locks, and prepared statements from leaking across tenants.
+//  6. Fail-closed dirty connection eviction: if ctx is cancelled/timed out, fn
+//     panics, rollback fails, role switch fails, or session reset fails, the
+//     physical connection is poisoned via driver.ErrBadConn and closed instead
+//     of reused.
 func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
 	if fn == nil {
 		return errors.New("pool: WithTenantTx requires non-nil callback")
 	}
-	quoted, err := QuoteSchema(schema)
+	quotedSchema, quotedRole, authzFailed, err := authorizeTenantTx(ctx, p.key, p.cfg, tenant, schema)
 	if err != nil {
+		if authzFailed {
+			p.authzRejects.Add(1)
+		}
 		return err
 	}
+	return p.withTenantTxAuthorized(ctx, tenant, schema, quotedSchema, quotedRole, opts, fn)
+}
+
+func (p *ManagedPool) withTenantTxAuthorized(ctx context.Context, tenant, schema, quotedSchema, quotedRole string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
 	fairTenant := tenant
 	if fairTenant == "" {
 		fairTenant = schema
 	}
-	lease, err := p.Acquire(ctx, fairTenant, schema)
+	lease, err := p.acquireAuthorized(ctx, fairTenant, schema)
 	if err != nil {
 		return err
 	}
@@ -821,13 +911,24 @@ func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, o
 			}
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "SET LOCAL search_path = "+quoted+", pg_temp"); err != nil {
+		if quotedRole != "" {
+			if _, err = tx.ExecContext(ctx, "SET LOCAL ROLE "+quotedRole); err != nil {
+				_ = tx.Rollback()
+				p.evictDirtyConn(conn)
+				if attempt == 0 && ctx.Err() == nil && errors.Is(err, driver.ErrBadConn) {
+					continue
+				}
+				return fmt.Errorf("pool: set local role %s: %w", quotedRole, err)
+			}
+			p.roleSwitches.Add(1)
+		}
+		if _, err = tx.ExecContext(ctx, "SET LOCAL search_path = "+quotedSchema+", pg_temp"); err != nil {
 			_ = tx.Rollback()
 			p.evictDirtyConn(conn)
 			if attempt == 0 && ctx.Err() == nil && errors.Is(err, driver.ErrBadConn) {
 				continue
 			}
-			return fmt.Errorf("pool: set local search_path %s: %w", quoted, err)
+			return fmt.Errorf("pool: set local search_path %s: %w", quotedSchema, err)
 		}
 		break
 	}
@@ -835,6 +936,7 @@ func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, o
 	dirty := false
 	committed := false
 	panicked := true
+	roleUsed := quotedRole != ""
 	defer func() {
 		if panicked || !committed {
 			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
@@ -844,9 +946,9 @@ func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, o
 		if panicked || ctx.Err() != nil {
 			dirty = true
 		}
-		if !dirty && !p.cfg.DisableSessionReset {
+		if !dirty && (!p.cfg.DisableSessionReset || roleUsed) {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), p.cfg.SessionResetTimeout)
-			resetErr := p.resetConnSession(cleanCtx, conn)
+			resetErr := p.resetConnSession(cleanCtx, conn, roleUsed)
 			cancel()
 			if resetErr != nil {
 				p.sessionResetErrors.Add(1)
@@ -876,18 +978,30 @@ func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, o
 	return nil
 }
 
-// WithSchemaTx runs fn in a transaction scoped to schema via transaction-local
-// `SET LOCAL search_path = "<validated_schema>", pg_temp` and post-transaction
+// WithSchemaTx runs fn in a transaction scoped to schema via pre-acquire
+// authorization, optional `SET LOCAL ROLE`, transaction-local
+// `SET LOCAL search_path = "<validated_schema>", pg_temp`, and post-transaction
 // session hygiene. Equivalent to WithTenantTx.
 func (p *ManagedPool) WithSchemaTx(ctx context.Context, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
 	return p.WithTenantTx(ctx, tenant, schema, opts, fn)
 }
 
-func (p *ManagedPool) resetConnSession(ctx context.Context, conn *sql.Conn) error {
+func (p *ManagedPool) resetConnSession(ctx context.Context, conn *sql.Conn, resetRole bool) error {
+	if p.cfg.DisableSessionReset {
+		if resetRole {
+			return resetPGRoleOnly(ctx, conn)
+		}
+		return nil
+	}
 	if p.cfg.SessionReset != nil {
+		if resetRole {
+			if err := resetPGRoleOnly(ctx, conn); err != nil {
+				return err
+			}
+		}
 		return p.cfg.SessionReset(ctx, conn)
 	}
-	return resetPGConnSession(ctx, conn)
+	return resetPGConnSessionWithRole(ctx, conn, resetRole)
 }
 
 func (p *ManagedPool) evictDirtyConn(conn *sql.Conn) {
@@ -974,6 +1088,8 @@ func (p *ManagedPool) Metrics() PoolMetrics {
 		SessionResets:       p.sessionResets.Load(),
 		SessionResetErrors:  p.sessionResetErrors.Load(),
 		DirtyConnsEvicted:   p.dirtyConnsEvicted.Load(),
+		AuthzRejects:        p.authzRejects.Load(),
+		RoleSwitches:        p.roleSwitches.Load(),
 		ActiveTenants:       activeTenants,
 		LastUsed:            time.Unix(0, p.lastUsed.Load()),
 	}
@@ -1020,4 +1136,3 @@ func (p *ManagedPool) releaseTenantSlot(tenant string, s *tenantSlot) {
 	<-s.sem
 	p.unrefTenantSlot(tenant, s)
 }
-
