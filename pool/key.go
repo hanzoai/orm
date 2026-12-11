@@ -19,15 +19,15 @@ const DefaultIsolationClass = "default"
 // or credential/option digests.
 type Key struct {
 	// Endpoint is the normalized target host:port/database (never contains secrets).
-	Endpoint string
+	Endpoint string `json:"endpoint"`
 	// Role is the database user/role name.
-	Role string
+	Role string `json:"role"`
 	// IsolationClass separates incompatible pool classes (e.g. "default", "described", "admin", "locks").
-	IsolationClass string
+	IsolationClass string `json:"isolation_class"`
 	// CredHash is a SHA-256 hex digest of the full canonical DSN/credentials and
 	// connection parameters, ensuring distinct passwords, TLS modes, or runtime
 	// parameters never share a pool.
-	CredHash string
+	CredHash string `json:"cred_hash"`
 }
 
 // Validate ensures the pool key has the required fields for safe isolation.
@@ -186,3 +186,64 @@ func parseLibpqKV(s string) map[string]string {
 	}
 	return out
 }
+
+// SafeSharedDSN returns a PostgreSQL DSN configured for safe multi-tenant
+// connection reuse on a shared pool by disabling driver-side prepared-statement
+// and description caching (statement_cache_capacity=0,
+// description_cache_capacity=0) and enforcing a non-caching execution mode
+// (default_query_exec_mode=exec, preserving simple_protocol or describe_exec if
+// already configured).
+//
+// Supports both PostgreSQL URL DSNs (postgres://, postgresql://) and libpq
+// key=value DSNs.
+func SafeSharedDSN(dsn string) (string, error) {
+	raw := strings.TrimSpace(dsn)
+	if raw == "" {
+		return "", errors.New("pool: DSN is empty")
+	}
+	isSafeMode := func(m string) bool {
+		switch strings.ToLower(strings.TrimSpace(m)) {
+		case "exec", "simple_protocol", "describe_exec":
+			return true
+		default:
+			return false
+		}
+	}
+
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("pool: invalid DSN URL: %w", err)
+		}
+		scheme, _, _ := strings.Cut(strings.ToLower(u.Scheme), "+")
+		if scheme != "postgres" && scheme != "postgresql" {
+			return "", fmt.Errorf("pool: unsupported DSN scheme %q", u.Scheme)
+		}
+		q := u.Query()
+		if !isSafeMode(q.Get("default_query_exec_mode")) {
+			q.Set("default_query_exec_mode", "exec")
+		}
+		q.Set("statement_cache_capacity", "0")
+		q.Set("description_cache_capacity", "0")
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+
+	kv := parseLibpqKV(raw)
+	if kv["host"] == "" && kv["hostaddr"] == "" {
+		return "", errors.New("pool: libpq DSN missing host")
+	}
+	var b strings.Builder
+	b.WriteString(raw)
+	if !isSafeMode(kv["default_query_exec_mode"]) {
+		b.WriteString(" default_query_exec_mode=exec")
+	}
+	if kv["statement_cache_capacity"] != "0" {
+		b.WriteString(" statement_cache_capacity=0")
+	}
+	if kv["description_cache_capacity"] != "0" {
+		b.WriteString(" description_cache_capacity=0")
+	}
+	return b.String(), nil
+}
+

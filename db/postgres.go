@@ -139,8 +139,9 @@ const (
 // pgSchema is the table. Ids are compared and ordered by their bytes (COLLATE "C"),
 // as SQLite compares them: a walk in key order (After) and a cursor are ranges over
 // the id, and must be the same on every database whatever its locale.
-const pgSchema = `
-	CREATE TABLE IF NOT EXISTS _entities (
+func (db *PostgresDB) pgSchemaDDL() string {
+	return `
+	CREATE TABLE IF NOT EXISTS ` + db.table() + ` (
 		id TEXT COLLATE "C" PRIMARY KEY,
 		kind TEXT NOT NULL,
 		parent_id TEXT,
@@ -149,22 +150,23 @@ const pgSchema = `
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 		deleted BOOLEAN NOT NULL DEFAULT false
 	)`
+}
 
-// pgBase is the two indexes every store has, by name. CREATE INDEX locks out the
-// table's writers even to find itself already there, and a store is opened again
-// and again, so each is asked for before it is made.
-var pgBase = [...][2]string{
-	{"idx_entities_kind", `CREATE INDEX idx_entities_kind ON _entities(kind)`},
-	{"idx_entities_parent", `CREATE INDEX idx_entities_parent ON _entities(parent_id)`},
+func (db *PostgresDB) pgBaseIndexes() [2][2]string {
+	tbl := db.table()
+	return [2][2]string{
+		{"idx_entities_kind", `CREATE INDEX idx_entities_kind ON ` + tbl + `(kind)`},
+		{"idx_entities_parent", `CREATE INDEX idx_entities_parent ON ` + tbl + `(parent_id)`},
+	}
 }
 
 func (db *PostgresDB) initSchema(ctx context.Context) error {
 	return db.locked(ctx, migrateLock, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, pgSchema); err != nil {
+		if _, err := tx.ExecContext(ctx, db.pgSchemaDDL()); err != nil {
 			return err
 		}
-		for _, ix := range pgBase {
-			if err := createIndex(ctx, tx, ix[0], ix[1]); err != nil {
+		for _, ix := range db.pgBaseIndexes() {
+			if err := db.createIndex(ctx, tx, ix[0], ix[1]); err != nil {
 				return err
 			}
 		}
@@ -174,7 +176,8 @@ func (db *PostgresDB) initSchema(ctx context.Context) error {
 
 // locked runs fn in one transaction that holds lock, an advisory lock expression
 // above. When schema is set, transaction-local SET LOCAL search_path scopes DDL
-// and current_schema() safely without mutating pooled session state.
+// safely (with pg_temp last) and advisory locks use the explicit schema name
+// without mutating pooled session state.
 func (db *PostgresDB) locked(ctx context.Context, lock string, fn func(tx *sql.Tx) error) error {
 	tx, err := db.conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -182,12 +185,22 @@ func (db *PostgresDB) locked(ctx context.Context, lock string, fn func(tx *sql.T
 	}
 	defer func() { _ = tx.Rollback() }()
 	if db.quotedSchema != "" {
-		if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = `+db.quotedSchema); err != nil {
+		if _, err := tx.ExecContext(ctx, `SET LOCAL search_path = `+db.quotedSchema+`, pg_temp`); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT `+lock); err != nil {
-		return err
+	if db.schema != "" && lock == migrateLock {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, db.schema+":migrate"); err != nil {
+			return err
+		}
+	} else if db.schema != "" && lock == writeLock {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, db.schema+":write"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `SELECT `+lock); err != nil {
+			return err
+		}
 	}
 	if err := fn(tx); err != nil {
 		return err
@@ -195,15 +208,23 @@ func (db *PostgresDB) locked(ctx context.Context, lock string, fn func(tx *sql.T
 	return tx.Commit()
 }
 
-// createIndex runs ddl unless the schema already has an index called name.
-func createIndex(ctx context.Context, r runner, name, ddl string) error {
+// createIndex runs ddl unless the target schema already has an index called name.
+func (db *PostgresDB) createIndex(ctx context.Context, r runner, name, ddl string) error {
 	var have bool
-	if err := r.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)`,
-		name).Scan(&have); err != nil || have {
+	var err error
+	if db.schema != "" {
+		err = r.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = $2)`,
+			db.schema, name).Scan(&have)
+	} else {
+		err = r.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)`,
+			name).Scan(&have)
+	}
+	if err != nil || have {
 		return err
 	}
-	_, err := r.ExecContext(ctx, ddl)
+	_, err = r.ExecContext(ctx, ddl)
 	return err
 }
 
@@ -530,8 +551,10 @@ func (db *PostgresDB) Index(kind string, paths []string) error {
 	}
 	for _, p := range missing {
 		name := pgIndexName("_entities", kind, p)
+		ddl := fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ((%s)) WHERE %s`,
+			quoteIdent(name), db.table(), jsonField(p), pgKindClause(kind))
 		err := db.locked(context.Background(), migrateLock, func(tx *sql.Tx) error {
-			return createIndex(context.Background(), tx, name, pgIndexDDL("_entities", kind, p))
+			return db.createIndex(context.Background(), tx, name, ddl)
 		})
 		if err != nil {
 			return fmt.Errorf("db: index %s.%s: %w", kind, p, err)

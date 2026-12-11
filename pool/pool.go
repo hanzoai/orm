@@ -3,22 +3,26 @@ package pool
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultMaxOpenConns    = 16
-	defaultMaxIdleConns    = 8
-	defaultConnMaxIdleTime = 2 * time.Minute
-	defaultConnMaxLifetime = 30 * time.Minute
-	defaultAcquireTimeout  = 10 * time.Second
-	defaultIdlePoolTTL     = 10 * time.Minute
-	defaultLeakThreshold   = 30 * time.Second
+	defaultMaxOpenConns        = 16
+	defaultMaxIdleConns        = 8
+	defaultConnMaxIdleTime     = 2 * time.Minute
+	defaultConnMaxLifetime     = 30 * time.Minute
+	defaultAcquireTimeout      = 10 * time.Second
+	defaultIdlePoolTTL         = 10 * time.Minute
+	defaultLeakThreshold       = 30 * time.Second
+	defaultSessionResetTimeout = 2 * time.Second
 )
 
 var (
@@ -30,6 +34,8 @@ var (
 	ErrAcquireTimeout = errors.New("pool: acquire deadline exceeded")
 	// ErrTenantThrottled is returned when a caller fails to acquire its per-tenant fairness slot.
 	ErrTenantThrottled = errors.New("pool: tenant concurrency limit reached")
+	// ErrBudgetExceeded is returned by Registry.CheckBudget when open connections exceed a fleet ceiling.
+	ErrBudgetExceeded = errors.New("pool: fleet connection budget exceeded")
 )
 
 // Config configures a Registry and every ManagedPool it creates.
@@ -51,7 +57,7 @@ type Config struct {
 	// Defaults to 30m.
 	ConnMaxLifetime time.Duration
 
-	// AcquireTimeout bounds how long Acquire/WithSchemaTx waits for a slot.
+	// AcquireTimeout bounds how long Acquire/WithTenantTx/WithSchemaTx waits for a slot.
 	// Defaults to 10s.
 	AcquireTimeout time.Duration
 
@@ -82,6 +88,23 @@ type Config struct {
 	// OnLeak is invoked whenever CheckLeaks or a tardy Release detects a lease
 	// held longer than LeakThreshold.
 	OnLeak func(LeakReport)
+
+	// SessionResetTimeout bounds the cleanup query executed on a pinned
+	// connection before returning it to the shared pool after WithTenantTx /
+	// WithSchemaTx. Defaults to 2s.
+	SessionResetTimeout time.Duration
+
+	// DisableSessionReset disables the automatic post-transaction session reset
+	// (DISCARD ALL / pgx DeallocateAll) in WithTenantTx / WithSchemaTx.
+	// Leave false (default) for multi-tenant PostgreSQL pools so temporary
+	// tables, session GUCs, listeners, and prepared statements cannot leak.
+	DisableSessionReset bool
+
+	// SessionReset overrides the default post-transaction session hygiene
+	// function run on the pinned *sql.Conn before returning it to *sql.DB.
+	// Returning a non-nil error causes the physical connection to be evicted
+	// via driver.ErrBadConn rather than reused.
+	SessionReset func(ctx context.Context, conn *sql.Conn) error
 
 	// Open lazily creates a *sql.DB for key. It MUST NOT eagerly ping or hold
 	// connections open on construction; database/sql establishes connections
@@ -137,6 +160,9 @@ func (c Config) normalized() (Config, error) {
 	if c.LeakThreshold == 0 {
 		c.LeakThreshold = defaultLeakThreshold
 	}
+	if c.SessionResetTimeout <= 0 {
+		c.SessionResetTimeout = defaultSessionResetTimeout
+	}
 	if c.Clock == nil {
 		c.Clock = time.Now
 	}
@@ -145,43 +171,75 @@ func (c Config) normalized() (Config, error) {
 
 // LeakReport describes a lease held longer than Config.LeakThreshold.
 type LeakReport struct {
-	Pool       Key
-	LeaseID    uint64
-	Tenant     string
-	Schema     string
-	AcquiredAt time.Time
-	HeldFor    time.Duration
-	Stack      string
+	Pool       Key           `json:"pool"`
+	LeaseID    uint64        `json:"lease_id"`
+	Tenant     string        `json:"tenant"`
+	Schema     string        `json:"schema"`
+	AcquiredAt time.Time     `json:"acquired_at"`
+	HeldFor    time.Duration `json:"held_for_ns"`
+	Stack      string        `json:"stack,omitempty"`
+}
+
+// TenantFairnessMetrics captures active per-tenant fairness utilization on a
+// shared ManagedPool without unbounded cardinality retention.
+type TenantFairnessMetrics struct {
+	Tenant       string `json:"tenant"`
+	ActiveLeases int64  `json:"active_leases"`
+	Waiting      int64  `json:"waiting"`
+	Throttled    int64  `json:"throttled"`
+	Limit        int    `json:"limit"`
 }
 
 // PoolMetrics is a point-in-time snapshot of a ManagedPool's utilization,
-// saturation, fairness throttling, and leak counters.
+// wait latency, saturation, session hygiene, fairness throttling, and leaks.
 type PoolMetrics struct {
-	Key              Key
-	DBStats          sql.DBStats
-	AcquireTotal     int64
-	AcquireTimeouts  int64
-	SaturatedRejects int64
-	TenantThrottled  int64
-	ActiveLeases     int64
-	CurrentWaiters   int64
-	SuspectedLeaks   int64
-	LastUsed         time.Time
+	Key                 Key                     `json:"key"`
+	DBStats             sql.DBStats             `json:"db_stats"`
+	MaxOpenConns        int                     `json:"max_open_conns"`
+	MaxIdleConns        int                     `json:"max_idle_conns"`
+	MaxWaiters          int                     `json:"max_waiters"`
+	MaxConnsPerTenant   int                     `json:"max_conns_per_tenant"`
+	AcquireTotal        int64                   `json:"acquire_total"`
+	AcquireWaitCount    int64                   `json:"acquire_wait_count"`
+	AcquireWaitDuration time.Duration           `json:"acquire_wait_duration_ns"`
+	AcquireTimeouts     int64                   `json:"acquire_timeouts"`
+	SaturatedRejects    int64                   `json:"saturated_rejects"`
+	TenantThrottled     int64                   `json:"tenant_throttled"`
+	ActiveLeases        int64                   `json:"active_leases"`
+	CurrentWaiters      int64                   `json:"current_waiters"`
+	SuspectedLeaks      int64                   `json:"suspected_leaks"`
+	SessionResets       int64                   `json:"session_resets"`
+	SessionResetErrors  int64                   `json:"session_reset_errors"`
+	DirtyConnsEvicted   int64                   `json:"dirty_conns_evicted"`
+	ActiveTenants       []TenantFairnessMetrics `json:"active_tenants,omitempty"`
+	LastUsed            time.Time               `json:"last_used"`
 }
 
-// RegistryMetrics aggregates metrics across every pool in a Registry.
+// RegistryMetrics aggregates fleet-wide connection budget metrics across every
+// ManagedPool in a Registry.
 type RegistryMetrics struct {
-	PoolsOpen             int
-	PoolsEvicted          int64
-	TotalOpenConns        int
-	TotalInUse            int
-	TotalIdle             int
-	TotalActiveLeases     int64
-	TotalSuspectedLeaks   int64
-	TotalSaturatedRejects int64
-	TotalAcquireTimeouts  int64
-	TotalTenantThrottled  int64
-	Pools                 []PoolMetrics
+	PoolsOpen                int           `json:"pools_open"`
+	PoolsEvicted             int64         `json:"pools_evicted"`
+	TotalMaxOpenConns        int           `json:"total_max_open_conns"`
+	TotalOpenConns           int           `json:"total_open_conns"`
+	TotalInUse               int           `json:"total_in_use"`
+	TotalIdle                int           `json:"total_idle"`
+	UtilizationRatio         float64       `json:"utilization_ratio"`
+	TotalAcquireTotal        int64         `json:"total_acquire_total"`
+	TotalAcquireWaitCount    int64         `json:"total_acquire_wait_count"`
+	TotalAcquireWaitDuration time.Duration `json:"total_acquire_wait_duration_ns"`
+	TotalDBWaitCount         int64         `json:"total_db_wait_count"`
+	TotalDBWaitDuration      time.Duration `json:"total_db_wait_duration_ns"`
+	TotalActiveLeases        int64         `json:"total_active_leases"`
+	TotalCurrentWaiters      int64         `json:"total_current_waiters"`
+	TotalSuspectedLeaks      int64         `json:"total_suspected_leaks"`
+	TotalSaturatedRejects    int64         `json:"total_saturated_rejects"`
+	TotalAcquireTimeouts     int64         `json:"total_acquire_timeouts"`
+	TotalTenantThrottled     int64         `json:"total_tenant_throttled"`
+	TotalSessionResets       int64         `json:"total_session_resets"`
+	TotalSessionResetErrors  int64         `json:"total_session_reset_errors"`
+	TotalDirtyConnsEvicted   int64         `json:"total_dirty_conns_evicted"`
+	Pools                    []PoolMetrics `json:"pools"`
 }
 
 // Registry manages a bounded set of shared *sql.DB pools keyed by Key.
@@ -280,18 +338,27 @@ func (r *Registry) Get(key Key) (*ManagedPool, error) {
 	return p, err
 }
 
-// WithSchemaTx runs fn inside a transaction on key's shared pool with
-// transaction-local `SET LOCAL search_path = "<validated_schema>"`.
+// WithTenantTx runs fn inside a transaction on key's shared pool strictly
+// scoped to tenant/schema with transaction-local `SET LOCAL search_path =
+// "<validated_schema>", pg_temp` AND full post-transaction session hygiene
+// (`DISCARD ALL` + driver statement-cache reset) on the pinned connection.
 //
-// PostgreSQL automatically reverts SET LOCAL on COMMIT, ROLLBACK, statement
-// error, aborted transaction, context cancellation, or timeout, guaranteeing
-// zero cross-tenant search_path leakage on pooled connections.
-func (r *Registry) WithSchemaTx(ctx context.Context, key Key, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+// If the context is cancelled, the callback panics, rollback fails, or session
+// reset fails, the physical connection is evicted via driver.ErrBadConn rather
+// than returned to the shared pool.
+func (r *Registry) WithTenantTx(ctx context.Context, key Key, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
 	p, err := r.Get(key)
 	if err != nil {
 		return err
 	}
-	return p.WithSchemaTx(ctx, tenant, schema, opts, fn)
+	return p.WithTenantTx(ctx, tenant, schema, opts, fn)
+}
+
+// WithSchemaTx runs fn inside a transaction on key's shared pool with
+// transaction-local `SET LOCAL search_path = "<validated_schema>", pg_temp` and
+// post-transaction session hygiene. Equivalent to WithTenantTx.
+func (r *Registry) WithSchemaTx(ctx context.Context, key Key, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+	return r.WithTenantTx(ctx, key, tenant, schema, opts, fn)
 }
 
 // EvictIdle closes and removes pools that have zero active leases and have been
@@ -341,7 +408,7 @@ func (r *Registry) CheckLeaks() []LeakReport {
 	return reports
 }
 
-// Metrics returns an aggregated snapshot across every pool in the registry.
+// Metrics returns an aggregated fleet-wide snapshot across every pool in the registry.
 func (r *Registry) Metrics() RegistryMetrics {
 	r.mu.RLock()
 	pools := make([]*ManagedPool, 0, len(r.pools))
@@ -358,16 +425,52 @@ func (r *Registry) Metrics() RegistryMetrics {
 	for _, p := range pools {
 		pm := p.Metrics()
 		out.Pools = append(out.Pools, pm)
+		out.TotalMaxOpenConns += pm.MaxOpenConns
 		out.TotalOpenConns += pm.DBStats.OpenConnections
 		out.TotalInUse += pm.DBStats.InUse
 		out.TotalIdle += pm.DBStats.Idle
+		out.TotalAcquireTotal += pm.AcquireTotal
+		out.TotalAcquireWaitCount += pm.AcquireWaitCount
+		out.TotalAcquireWaitDuration += pm.AcquireWaitDuration
+		out.TotalDBWaitCount += pm.DBStats.WaitCount
+		out.TotalDBWaitDuration += pm.DBStats.WaitDuration
 		out.TotalActiveLeases += pm.ActiveLeases
+		out.TotalCurrentWaiters += pm.CurrentWaiters
 		out.TotalSuspectedLeaks += pm.SuspectedLeaks
 		out.TotalSaturatedRejects += pm.SaturatedRejects
 		out.TotalAcquireTimeouts += pm.AcquireTimeouts
 		out.TotalTenantThrottled += pm.TenantThrottled
+		out.TotalSessionResets += pm.SessionResets
+		out.TotalSessionResetErrors += pm.SessionResetErrors
+		out.TotalDirtyConnsEvicted += pm.DirtyConnsEvicted
+	}
+	sort.Slice(out.Pools, func(i, j int) bool {
+		return out.Pools[i].Key.String() < out.Pools[j].Key.String()
+	})
+	if out.TotalMaxOpenConns > 0 {
+		out.UtilizationRatio = float64(out.TotalInUse) / float64(out.TotalMaxOpenConns)
 	}
 	return out
+}
+
+// SnapshotJSON marshals the fleet-wide RegistryMetrics snapshot as structured JSON
+// suitable for telemetry endpoints, receipts, and regression gates.
+func (r *Registry) SnapshotJSON() ([]byte, error) {
+	return json.Marshal(r.Metrics())
+}
+
+// CheckBudget verifies that total open connections across all pools in the
+// registry do not exceed maxOpenConns. Returns ErrBudgetExceeded if breached.
+func (r *Registry) CheckBudget(maxOpenConns int) error {
+	if maxOpenConns <= 0 {
+		return nil
+	}
+	m := r.Metrics()
+	if m.TotalOpenConns > maxOpenConns {
+		return fmt.Errorf("%w: %d open connections across %d pools exceeds budget %d",
+			ErrBudgetExceeded, m.TotalOpenConns, m.PoolsOpen, maxOpenConns)
+	}
+	return nil
 }
 
 // Close closes every pool owned by the registry. Subsequent Get calls return ErrClosed.
@@ -395,7 +498,7 @@ func (r *Registry) Close() error {
 }
 
 // ManagedPool wraps a single bounded *sql.DB with backpressure, per-tenant
-// fairness, saturation metrics, and checkout leak detection.
+// fairness, saturation metrics, session hygiene, and checkout leak detection.
 type ManagedPool struct {
 	key Key
 	cfg Config
@@ -413,18 +516,26 @@ type ManagedPool struct {
 	closed   atomic.Bool
 	lastUsed atomic.Int64 // unix nanos from cfg.Clock
 
-	acquireTotal     atomic.Int64
-	acquireTimeouts  atomic.Int64
-	saturatedRejects atomic.Int64
-	tenantThrottled  atomic.Int64
-	activeLeases     atomic.Int64
-	currentWaiters   atomic.Int64
-	suspectedLeaks   atomic.Int64
+	acquireTotal       atomic.Int64
+	acquireWaitCount   atomic.Int64
+	acquireWaitNanos   atomic.Int64
+	acquireTimeouts    atomic.Int64
+	saturatedRejects   atomic.Int64
+	tenantThrottled    atomic.Int64
+	activeLeases       atomic.Int64
+	currentWaiters     atomic.Int64
+	suspectedLeaks     atomic.Int64
+	sessionResets      atomic.Int64
+	sessionResetErrors atomic.Int64
+	dirtyConnsEvicted  atomic.Int64
 }
 
 type tenantSlot struct {
-	sem  chan struct{}
-	refs int
+	sem       chan struct{}
+	refs      int
+	active    atomic.Int64
+	waiting   atomic.Int64
+	throttled atomic.Int64
 }
 
 type activeLease struct {
@@ -559,6 +670,9 @@ func (p *ManagedPool) Acquire(ctx context.Context, tenant, schema string) (*Leas
 	waitCtx, cancel := p.acquireContext(ctx)
 	defer cancel()
 
+	waitStart := time.Now()
+	waited := false
+
 	// Step 1: Acquire per-tenant fairness slot BEFORE global slot so one noisy
 	// tenant cannot consume all global slots and starve other tenants.
 	var slot *tenantSlot
@@ -566,11 +680,19 @@ func (p *ManagedPool) Acquire(ctx context.Context, tenant, schema string) (*Leas
 		slot = p.refTenantSlot(tenant)
 		select {
 		case slot.sem <- struct{}{}:
+			slot.active.Add(1)
 		default:
+			waited = true
 			p.tenantThrottled.Add(1)
+			slot.throttled.Add(1)
+			slot.waiting.Add(1)
 			select {
 			case slot.sem <- struct{}{}:
+				slot.waiting.Add(-1)
+				slot.active.Add(1)
 			case <-waitCtx.Done():
+				slot.waiting.Add(-1)
+				p.recordAcquireWait(waitStart)
 				p.unrefTenantSlot(tenant, slot)
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -584,15 +706,25 @@ func (p *ManagedPool) Acquire(ctx context.Context, tenant, schema string) (*Leas
 	// Step 2: Acquire global pool slot.
 	select {
 	case p.globalSem <- struct{}{}:
-	case <-waitCtx.Done():
-		if slot != nil {
-			p.releaseTenantSlot(tenant, slot)
+	default:
+		waited = true
+		select {
+		case p.globalSem <- struct{}{}:
+		case <-waitCtx.Done():
+			p.recordAcquireWait(waitStart)
+			if slot != nil {
+				p.releaseTenantSlot(tenant, slot)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			p.acquireTimeouts.Add(1)
+			return nil, fmt.Errorf("%w: waited %v on %s", ErrAcquireTimeout, p.cfg.AcquireTimeout, p.key)
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		p.acquireTimeouts.Add(1)
-		return nil, fmt.Errorf("%w: waited %v on %s", ErrAcquireTimeout, p.cfg.AcquireTimeout, p.key)
+	}
+
+	if waited {
+		p.recordAcquireWait(waitStart)
 	}
 
 	if p.closed.Load() {
@@ -630,14 +762,32 @@ func (p *ManagedPool) Acquire(ctx context.Context, tenant, schema string) (*Leas
 	}, nil
 }
 
-// WithSchemaTx runs fn in a transaction scoped to schema via transaction-local
-// `SET LOCAL search_path = "<validated_schema>"`.
+func (p *ManagedPool) recordAcquireWait(start time.Time) {
+	p.acquireWaitCount.Add(1)
+	if d := time.Since(start); d > 0 {
+		p.acquireWaitNanos.Add(d.Nanoseconds())
+	}
+}
+
+// WithTenantTx runs fn inside a transaction strictly scoped to tenant/schema on
+// a pinned connection from the shared pool.
 //
-// schema is validated fail-closed before acquiring any connection. On any
-// error, abort, panic, context cancellation, or timeout, the transaction is
-// rolled back and PostgreSQL automatically discards the transaction-local
-// search_path before the connection is returned to the pool.
-func (p *ManagedPool) WithSchemaTx(ctx context.Context, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+// Isolation and hygiene guarantees:
+//  1. Fail-closed schema validation via QuoteSchema before touching the pool.
+//  2. Bounded per-tenant fairness, waiter backpressure, and leak tracking.
+//  3. Transaction-local `SET LOCAL search_path = "<schema>", pg_temp`, placing
+//     pg_temp last so temporary objects can never shadow tenant schema tables.
+//  4. Full post-transaction session hygiene on the pinned *sql.Conn before
+//     returning it to *sql.DB (`DISCARD ALL` + pgx statement-cache reset),
+//     preventing temp tables, session GUCs, listeners, advisory locks, and
+//     prepared statements from leaking across tenants.
+//  5. Fail-closed dirty connection eviction: if ctx is cancelled/timed out, fn
+//     panics, rollback fails, or session reset fails, the physical connection is
+//     poisoned via driver.ErrBadConn and closed instead of reused.
+func (p *ManagedPool) WithTenantTx(ctx context.Context, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+	if fn == nil {
+		return errors.New("pool: WithTenantTx requires non-nil callback")
+	}
 	quoted, err := QuoteSchema(schema)
 	if err != nil {
 		return err
@@ -652,19 +802,98 @@ func (p *ManagedPool) WithSchemaTx(ctx context.Context, tenant, schema string, o
 	}
 	defer lease.Release()
 
-	tx, err := p.db.BeginTx(ctx, opts)
-	if err != nil {
-		return err
+	// Retry once on pre-callback driver.ErrBadConn (e.g., stale idle socket
+	// closed by the server) before any user SQL has executed.
+	var (
+		conn *sql.Conn
+		tx   *sql.Tx
+	)
+	for attempt := range 2 {
+		conn, err = p.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		tx, err = conn.BeginTx(ctx, opts)
+		if err != nil {
+			p.evictDirtyConn(conn)
+			if attempt == 0 && ctx.Err() == nil && errors.Is(err, driver.ErrBadConn) {
+				continue
+			}
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "SET LOCAL search_path = "+quoted+", pg_temp"); err != nil {
+			_ = tx.Rollback()
+			p.evictDirtyConn(conn)
+			if attempt == 0 && ctx.Err() == nil && errors.Is(err, driver.ErrBadConn) {
+				continue
+			}
+			return fmt.Errorf("pool: set local search_path %s: %w", quoted, err)
+		}
+		break
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = "+quoted); err != nil {
-		return fmt.Errorf("pool: set local search_path %s: %w", quoted, err)
-	}
+	dirty := false
+	committed := false
+	panicked := true
+	defer func() {
+		if panicked || !committed {
+			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+				dirty = true
+			}
+		}
+		if panicked || ctx.Err() != nil {
+			dirty = true
+		}
+		if !dirty && !p.cfg.DisableSessionReset {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), p.cfg.SessionResetTimeout)
+			resetErr := p.resetConnSession(cleanCtx, conn)
+			cancel()
+			if resetErr != nil {
+				p.sessionResetErrors.Add(1)
+				dirty = true
+			} else {
+				p.sessionResets.Add(1)
+			}
+		}
+		if dirty {
+			p.evictDirtyConn(conn)
+			return
+		}
+		_ = conn.Close()
+	}()
+
 	if err := fn(ctx, tx); err != nil {
+		panicked = false
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		panicked = false
+		dirty = true
+		return err
+	}
+	committed = true
+	panicked = false
+	return nil
+}
+
+// WithSchemaTx runs fn in a transaction scoped to schema via transaction-local
+// `SET LOCAL search_path = "<validated_schema>", pg_temp` and post-transaction
+// session hygiene. Equivalent to WithTenantTx.
+func (p *ManagedPool) WithSchemaTx(ctx context.Context, tenant, schema string, opts *sql.TxOptions, fn func(context.Context, *sql.Tx) error) error {
+	return p.WithTenantTx(ctx, tenant, schema, opts, fn)
+}
+
+func (p *ManagedPool) resetConnSession(ctx context.Context, conn *sql.Conn) error {
+	if p.cfg.SessionReset != nil {
+		return p.cfg.SessionReset(ctx, conn)
+	}
+	return resetPGConnSession(ctx, conn)
+}
+
+func (p *ManagedPool) evictDirtyConn(conn *sql.Conn) {
+	p.dirtyConnsEvicted.Add(1)
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
 }
 
 // CheckLeaks scans active leases for any exceeding Config.LeakThreshold.
@@ -707,17 +936,46 @@ func (p *ManagedPool) CheckLeaks() []LeakReport {
 
 // Metrics returns a point-in-time snapshot of this pool's statistics.
 func (p *ManagedPool) Metrics() PoolMetrics {
+	p.tenantMu.Lock()
+	var activeTenants []TenantFairnessMetrics
+	if len(p.tenantSems) > 0 {
+		activeTenants = make([]TenantFairnessMetrics, 0, len(p.tenantSems))
+		for tenant, slot := range p.tenantSems {
+			activeTenants = append(activeTenants, TenantFairnessMetrics{
+				Tenant:       tenant,
+				ActiveLeases: slot.active.Load(),
+				Waiting:      slot.waiting.Load(),
+				Throttled:    slot.throttled.Load(),
+				Limit:        p.cfg.MaxConnsPerTenant,
+			})
+		}
+		sort.Slice(activeTenants, func(i, j int) bool {
+			return activeTenants[i].Tenant < activeTenants[j].Tenant
+		})
+	}
+	p.tenantMu.Unlock()
+
 	return PoolMetrics{
-		Key:              p.key,
-		DBStats:          p.db.Stats(),
-		AcquireTotal:     p.acquireTotal.Load(),
-		AcquireTimeouts:  p.acquireTimeouts.Load(),
-		SaturatedRejects: p.saturatedRejects.Load(),
-		TenantThrottled:  p.tenantThrottled.Load(),
-		ActiveLeases:     p.activeLeases.Load(),
-		CurrentWaiters:   p.currentWaiters.Load(),
-		SuspectedLeaks:   p.suspectedLeaks.Load(),
-		LastUsed:         time.Unix(0, p.lastUsed.Load()),
+		Key:                 p.key,
+		DBStats:             p.db.Stats(),
+		MaxOpenConns:        p.cfg.MaxOpenConns,
+		MaxIdleConns:        p.cfg.MaxIdleConns,
+		MaxWaiters:          p.cfg.MaxWaiters,
+		MaxConnsPerTenant:   p.cfg.MaxConnsPerTenant,
+		AcquireTotal:        p.acquireTotal.Load(),
+		AcquireWaitCount:    p.acquireWaitCount.Load(),
+		AcquireWaitDuration: time.Duration(p.acquireWaitNanos.Load()),
+		AcquireTimeouts:     p.acquireTimeouts.Load(),
+		SaturatedRejects:    p.saturatedRejects.Load(),
+		TenantThrottled:     p.tenantThrottled.Load(),
+		ActiveLeases:        p.activeLeases.Load(),
+		CurrentWaiters:      p.currentWaiters.Load(),
+		SuspectedLeaks:      p.suspectedLeaks.Load(),
+		SessionResets:       p.sessionResets.Load(),
+		SessionResetErrors:  p.sessionResetErrors.Load(),
+		DirtyConnsEvicted:   p.dirtyConnsEvicted.Load(),
+		ActiveTenants:       activeTenants,
+		LastUsed:            time.Unix(0, p.lastUsed.Load()),
 	}
 }
 
@@ -758,6 +1016,8 @@ func (p *ManagedPool) unrefTenantSlot(tenant string, s *tenantSlot) {
 }
 
 func (p *ManagedPool) releaseTenantSlot(tenant string, s *tenantSlot) {
+	s.active.Add(-1)
 	<-s.sem
 	p.unrefTenantSlot(tenant, s)
 }
+
