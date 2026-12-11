@@ -100,3 +100,24 @@ func QualifyTable(schema, table string) (string, error) {
 	}
 	return qs + "." + qt, nil
 }
+
+// QualifyObject validates schema and a schema-scoped object name (table, view,
+// sequence, index, or routine) and returns "<schema>"."<object>".
+func QualifyObject(schema, object string) (string, error) {
+	return QualifyTable(schema, object)
+}
+
+// QualifyColumn validates schema, table, and column and returns
+// "<schema>"."<table>"."<column>" for explicit qualified SQL references.
+func QualifyColumn(schema, table, column string) (string, error) {
+	qt, err := QualifyTable(schema, table)
+	if err != nil {
+		return "", err
+	}
+	qc, err := QuoteIdent(column)
+	if err != nil {
+		return "", err
+	}
+	return qt + "." + qc, nil
+}
+
