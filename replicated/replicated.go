@@ -45,9 +45,9 @@ import (
 	"sync"
 
 	"hanzo.ai/orm/db"
-	"github.com/hanzoai/replicate"
-	_ "github.com/hanzoai/replicate/file" // file:// — a mounted volume, and tests
-	_ "github.com/hanzoai/replicate/s3"   // s3:// — production
+	"hanzo.ai/replicate"
+	_ "hanzo.ai/replicate/file" // file:// — a mounted volume, and tests
+	_ "hanzo.ai/replicate/s3"   // s3:// — production
 )
 
 // Config is a [db.NamespacesConfig] plus where the durable copies live.

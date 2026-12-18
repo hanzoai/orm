@@ -10,9 +10,9 @@ go 1.27.1
 replace hanzo.ai/orm => ../
 
 require (
-	github.com/hanzoai/replicate v0.9.6
-	github.com/luxfi/age v1.6.0
 	hanzo.ai/orm v0.6.17
+	hanzo.ai/replicate v0.9.15
+	lux.network/age v1.6.1
 )
 
 require (
@@ -46,21 +46,13 @@ require (
 	github.com/grandcat/zeroconf v1.0.0 // indirect
 	github.com/hablullah/go-hijri v1.0.2 // indirect
 	github.com/hablullah/go-juliandays v1.0.0 // indirect
-	github.com/hanzoai/csqlite v0.1.0 // indirect
 	github.com/hanzoai/ltx v0.5.1 // indirect
 	github.com/hanzoai/lz4/v4 v4.1.22 // indirect
-	github.com/hanzoai/sqlcipher v0.1.0 // indirect
-	github.com/hanzoai/sqlite v0.3.2 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/jalaali/go-jalaali v0.0.0-20210801064154-80525e88d958 // indirect
 	github.com/klauspost/compress v1.18.6 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/lmittmann/tint v1.1.3 // indirect
-	github.com/luxfi/accel v1.2.4 // indirect
-	github.com/luxfi/crypto v1.19.26 // indirect
-	github.com/luxfi/mdns v0.1.1 // indirect
-	github.com/luxfi/metric v1.7.0 // indirect
-	github.com/luxfi/zap v0.8.12 // indirect
 	github.com/magefile/mage v1.14.0 // indirect
 	github.com/markusmobius/go-dateparser v1.2.4 // indirect
 	github.com/mattn/go-isatty v0.0.22 // indirect
@@ -73,7 +65,6 @@ require (
 	github.com/valyala/fasthttp v1.72.0 // indirect
 	github.com/wasilibs/go-re2 v1.3.0 // indirect
 	github.com/zeebo/blake3 v0.2.4 // indirect
-	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	golang.org/x/crypto v0.54.0 // indirect
 	golang.org/x/mod v0.37.0 // indirect
 	golang.org/x/net v0.56.0 // indirect
@@ -85,6 +76,11 @@ require (
 	hanzo.ai/csqlite v0.1.4 // indirect
 	hanzo.ai/sqlcipher v0.1.2 // indirect
 	hanzo.ai/sqlite v0.5.12 // indirect
+	lux.network/accel v1.3.4 // indirect
+	lux.network/crypto v1.20.17 // indirect
+	lux.network/mdns v0.2.2 // indirect
+	lux.network/metric v1.11.5 // indirect
+	lux.network/zap v1.2.13 // indirect
 	modernc.org/libc v1.72.3 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

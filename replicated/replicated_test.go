@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"hanzo.ai/orm/db"
-	"github.com/hanzoai/replicate"
-	"github.com/luxfi/age"
+	"hanzo.ai/replicate"
+	"lux.network/age"
 )
 
 type note struct {
