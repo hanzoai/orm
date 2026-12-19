@@ -117,11 +117,17 @@ func TestZapPurePQDialer_PositiveAndFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrPurePQRequired without env certs, got %v", err)
 	}
 
-	// Valid ML-DSA-65 bundle succeeds over TLS 1.3 + MLKEM1024 mTLS.
+	// Partial HANZO_ZAP_TLS_* MUST fail closed (never silently fall back to plaintext).
+	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
+	if _, err := NewZapDB(&ZapConfig{Addr: "127.0.0.1:9655", Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired on partial HANZO_ZAP_TLS_*, got %v", err)
+	}
+
+	// Valid ML-DSA-65 bundle unconditionally activates Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA)
+	// with ZERO opt-in env flags.
 	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
 	t.Setenv("HANZO_ZAP_TLS_KEY", keyPath)
 	t.Setenv("HANZO_ZAP_TLS_CA", caPath)
-	t.Setenv("HANZO_SQL_ZAP_PURE_PQ", "true")
 
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
 	if err != nil {
