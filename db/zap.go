@@ -101,6 +101,7 @@ var errZapClosed = errors.New("db: zap: closed")
 // ZapDB implements db.DB over the ZAP-HTTP binary protocol.
 type ZapDB struct {
 	transport *zaphttp.Transport
+	dialCtx   func(ctx context.Context, network, addr string) (net.Conn, error)
 	cfg       ZapConfig
 	mu        sync.RWMutex
 	closed    bool
@@ -144,10 +145,15 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	ztSvc, normAddr, isZT := ztServiceName(dialAddr, DefaultPorts[cfg.Backend])
+	if isZT {
+		dialAddr = normAddr
+	}
+	dialCtx := newZAPDialContext(tlsCfg, ztSvc)
 
 	t := zaphttp.Dial("tcp", dialAddr)
-	if tlsCfg != nil {
-		t.SetDialContext(newZAPTLSDialContext(tlsCfg))
+	if dialCtx != nil {
+		t.SetDialContext(dialCtx)
 	}
 	t.SetReadTimeout(cfg.QueryTimeout)
 
@@ -155,6 +161,7 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 	cfgCopy.Addr = dialAddr
 	return &ZapDB{
 		transport: t,
+		dialCtx:   dialCtx,
 		cfg:       cfgCopy,
 		indexed:   new(sync.Map),
 	}, nil

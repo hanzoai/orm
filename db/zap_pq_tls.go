@@ -112,6 +112,10 @@ func resolveZapTLSConfig(cfg *ZapConfig) (addr string, tlsCfg *tls.Config, err e
 	addr = cfg.Addr
 	explicitScheme := false
 	switch {
+	case strings.HasPrefix(addr, "zap+purepq+zt://"):
+		explicitScheme = true
+	case strings.HasPrefix(addr, "zap+pq+zt://"):
+		explicitScheme = true
 	case strings.HasPrefix(addr, "zap+purepq://"):
 		addr = strings.TrimPrefix(addr, "zap+purepq://")
 		explicitScheme = true
