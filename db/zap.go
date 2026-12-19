@@ -18,6 +18,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,6 +78,21 @@ type ZapConfig struct {
 
 	// QueryTimeout is the per-query timeout (default 30s).
 	QueryTimeout time.Duration
+
+	// TLSConfig optionally secures ZAP connections with TLS (wrapped in
+	// Pure-PQ TLS 1.3 + MLKEM1024 + ML-DSA verification when PurePQ is true).
+	TLSConfig *tls.Config
+
+	// PurePQ enables fail-closed Pure-PQ mTLS 1.3 (MLKEM1024 + FIPS 204
+	// ML-DSA). When TLSConfig is nil, credentials are loaded from
+	// HANZO_ZAP_TLS_CERT, HANZO_ZAP_TLS_KEY, and HANZO_ZAP_TLS_CA.
+	// Also enabled automatically by zap+pq:// / zap+purepq:// Addr prefixes
+	// or HANZO_SQL_ZAP_PURE_PQ=true for ZapSQL backends.
+	PurePQ bool
+
+	// ServerName optionally overrides the TLS SNI server name (defaults to
+	// HANZO_ZAP_TLS_SERVER_NAME or "hanzo-pq-zap.internal").
+	ServerName string
 }
 
 // errZapClosed is every call on a ZapDB after Close: a store that cannot answer,
@@ -125,12 +141,22 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 		cfg.QueryTimeout = 30 * time.Second
 	}
 
-	t := zaphttp.Dial("tcp", cfg.Addr)
+	dialAddr, tlsCfg, err := resolveZapTLSConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	t := zaphttp.Dial("tcp", dialAddr)
+	if tlsCfg != nil {
+		t.SetDialContext(newZAPTLSDialContext(tlsCfg))
+	}
 	t.SetReadTimeout(cfg.QueryTimeout)
 
+	cfgCopy := *cfg
+	cfgCopy.Addr = dialAddr
 	return &ZapDB{
 		transport: t,
-		cfg:       *cfg,
+		cfg:       cfgCopy,
 		indexed:   new(sync.Map),
 	}, nil
 }
