@@ -10,7 +10,7 @@ require (
 	github.com/valyala/fasthttp v1.72.0
 	hanzo.ai/dbx v1.17.6
 	hanzo.ai/sqlite v0.5.12
-	zap-proto.io/http v0.3.13
+	zap-proto.io/http v0.3.14
 )
 
 require (
