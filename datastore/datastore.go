@@ -338,15 +338,21 @@ func (c *Conn) connect() {
 // dial opens a connection and proves it works. An unusable connection is
 // closed rather than returned, so a failed attempt leaks nothing.
 func (c *Conn) dial() (driver.Conn, error) {
-	conn, err := ds.Open(&ds.Options{
-		Addr: []string{c.cfg.Addr},
+	addr := c.cfg.Addr
+	opts := &ds.Options{
+		Addr: []string{addr},
 		Auth: ds.Auth{
 			Database: c.cfg.Database,
 			Username: c.cfg.User,
 			Password: c.cfg.Password,
 		},
 		DialTimeout: c.cfg.DialTimeout,
-	})
+	}
+	if svc, norm, isZT := parseZTAddr(addr); isZT {
+		opts.Addr = []string{norm}
+		opts.DialContext = ztDialContext(svc)
+	}
+	conn, err := ds.Open(opts)
 	if err != nil {
 		return nil, err
 	}

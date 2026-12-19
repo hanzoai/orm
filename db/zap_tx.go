@@ -55,10 +55,13 @@ func (z *ZapDB) sqlRunInTransaction(ctx context.Context, fn func(tx Transaction)
 // sqlTransaction is one attempt.
 func (z *ZapDB) sqlTransaction(ctx context.Context, fn func(tx Transaction) error) error {
 	t := zaphttp.Dial("tcp", z.cfg.Addr)
+	if z.dialCtx != nil {
+		t.SetDialContext(z.dialCtx)
+	}
 	t.SetReadTimeout(z.cfg.QueryTimeout)
 	t.SetMaxIdleConns(1)
 	defer t.CloseIdleConnections()
-	tx := &ZapDB{transport: t, cfg: z.cfg, tenantID: z.tenantID, inTx: true, indexed: z.indexed}
+	tx := &ZapDB{transport: t, dialCtx: z.dialCtx, cfg: z.cfg, tenantID: z.tenantID, inTx: true, indexed: z.indexed}
 
 	if err := tx.control(ctx, "begin", map[string]any{"isolation": "serializable"}); err != nil {
 		return err
