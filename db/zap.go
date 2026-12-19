@@ -79,15 +79,14 @@ type ZapConfig struct {
 	// QueryTimeout is the per-query timeout (default 30s).
 	QueryTimeout time.Duration
 
-	// TLSConfig optionally secures ZAP connections with TLS (wrapped in
-	// Pure-PQ TLS 1.3 + MLKEM1024 + ML-DSA verification when PurePQ is true).
+	// TLSConfig optionally provides explicit TLS credentials; always pinned
+	// unconditionally to Pure-PQ TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA).
 	TLSConfig *tls.Config
 
-	// PurePQ enables fail-closed Pure-PQ mTLS 1.3 (MLKEM1024 + FIPS 204
-	// ML-DSA). When TLSConfig is nil, credentials are loaded from
-	// HANZO_ZAP_TLS_CERT, HANZO_ZAP_TLS_KEY, and HANZO_ZAP_TLS_CA.
-	// Also enabled automatically by zap+pq:// / zap+purepq:// Addr prefixes
-	// or HANZO_SQL_ZAP_PURE_PQ=true for ZapSQL backends.
+	// PurePQ fails closed unless Pure-PQ mTLS 1.3 credentials are configured
+	// (even if HANZO_ZAP_TLS_* env vars are unset). Whenever TLSConfig or
+	// HANZO_ZAP_TLS_{CERT,KEY,CA} is present, Pure-PQ mTLS 1.3 is ALWAYS used
+	// unconditionally by default without requiring any env flag.
 	PurePQ bool
 
 	// ServerName optionally overrides the TLS SNI server name (defaults to

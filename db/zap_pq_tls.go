@@ -18,20 +18,11 @@ import (
 )
 
 var (
-	// ErrPurePQRequired is returned fail-closed when Pure-PQ mTLS 1.3 is enabled
-	// but TLS credentials are missing, non-ML-DSA, or the peer fails MLKEM1024 /
+	// ErrPurePQRequired is returned fail-closed when Pure-PQ mTLS 1.3 TLS
+	// credentials are missing, partial, non-ML-DSA, or the peer fails MLKEM1024 /
 	// FIPS 204 ML-DSA verification.
 	ErrPurePQRequired = errors.New("db: zap: pure post-quantum mTLS 1.3 (MLKEM1024 + ML-DSA) required")
 )
-
-func parseEnvBool(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
-}
 
 func isMLDSACert(c *x509.Certificate) bool {
 	if c == nil {
@@ -58,6 +49,12 @@ func verifyPurePQPeer(st tls.ConnectionState) error {
 		}
 	}
 	return nil
+}
+
+func hasEnvZAPTLS() bool {
+	return strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CERT")) != "" ||
+		strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_KEY")) != "" ||
+		strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CA")) != ""
 }
 
 // loadPurePQClientTLSFromEnv loads a fail-closed Pure-PQ mTLS 1.3 client config
@@ -106,42 +103,43 @@ func loadPurePQClientTLSFromEnv(serverName string) (*tls.Config, error) {
 	}, nil
 }
 
+// resolveZapTLSConfig enforces Pure-PQ mTLS 1.3 (TLS 1.3 + MLKEM1024 +
+// FIPS 204 ML-DSA) unconditionally whenever TLSConfig or HANZO_ZAP_TLS_*
+// credentials are present (or zap+pq:// / zap+purepq:// scheme is used).
+// Zero opt-in env flags are required; plaintext is only used when no TLS
+// credentials/config exist (e.g. local unit tests).
 func resolveZapTLSConfig(cfg *ZapConfig) (addr string, tlsCfg *tls.Config, err error) {
 	addr = cfg.Addr
-	purePQ := cfg.PurePQ
+	explicitScheme := false
 	switch {
 	case strings.HasPrefix(addr, "zap+purepq://"):
 		addr = strings.TrimPrefix(addr, "zap+purepq://")
-		purePQ = true
+		explicitScheme = true
 	case strings.HasPrefix(addr, "zap+pq://"):
 		addr = strings.TrimPrefix(addr, "zap+pq://")
-		purePQ = true
-	}
-	if !purePQ && cfg.Backend == ZapSQL && parseEnvBool(os.Getenv("HANZO_SQL_ZAP_PURE_PQ")) {
-		purePQ = true
+		explicitScheme = true
 	}
 
 	if cfg.TLSConfig != nil {
 		cloned := cfg.TLSConfig.Clone()
-		if purePQ {
-			cloned.MinVersion = tls.VersionTLS13
-			cloned.MaxVersion = tls.VersionTLS13
-			cloned.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
-			cloned.SessionTicketsDisabled = true
-			prev := cloned.VerifyConnection
-			cloned.VerifyConnection = func(st tls.ConnectionState) error {
-				if err := verifyPurePQPeer(st); err != nil {
-					return err
-				}
-				if prev != nil {
-					return prev(st)
-				}
-				return nil
+		cloned.MinVersion = tls.VersionTLS13
+		cloned.MaxVersion = tls.VersionTLS13
+		cloned.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
+		cloned.SessionTicketsDisabled = true
+		prev := cloned.VerifyConnection
+		cloned.VerifyConnection = func(st tls.ConnectionState) error {
+			if err := verifyPurePQPeer(st); err != nil {
+				return err
 			}
+			if prev != nil {
+				return prev(st)
+			}
+			return nil
 		}
 		return addr, cloned, nil
 	}
-	if !purePQ {
+
+	if !explicitScheme && !cfg.PurePQ && !hasEnvZAPTLS() {
 		return addr, nil, nil
 	}
 	tlsCfg, err = loadPurePQClientTLSFromEnv(cfg.ServerName)
