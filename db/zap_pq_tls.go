@@ -51,10 +51,9 @@ func verifyPurePQPeer(st tls.ConnectionState) error {
 	return nil
 }
 
-func hasEnvZAPTLS() bool {
-	return strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CERT")) != "" ||
-		strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_KEY")) != "" ||
-		strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_CA")) != ""
+func envORMZapPQ() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("HANZO_ORM_ZAP_PQ")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
 // loadPurePQClientTLSFromEnv loads a fail-closed Pure-PQ mTLS 1.3 client config
@@ -103,25 +102,46 @@ func loadPurePQClientTLSFromEnv(serverName string) (*tls.Config, error) {
 	}, nil
 }
 
-// resolveZapTLSConfig enforces Pure-PQ mTLS 1.3 (TLS 1.3 + MLKEM1024 +
-// FIPS 204 ML-DSA) unconditionally whenever TLSConfig or HANZO_ZAP_TLS_*
-// credentials are present (or zap+pq:// / zap+purepq:// scheme is used).
-// Zero opt-in env flags are required; plaintext is only used when no TLS
-// credentials/config exist (e.g. local unit tests).
+// resolveZapTLSConfig enforces fail-closed Pure-PQ mTLS 1.3 (TLS 1.3 +
+// MLKEM1024 + FIPS 204 ML-DSA) when explicitly requested by scheme
+// (sql+pq://, sql+purepq://, sql+tls://, zap+pq://, zap+purepq://, zap+tls://,
+// and their +zt variants), cfg.TLSConfig, cfg.PurePQ, or HANZO_ORM_ZAP_PQ=true.
+// Plain sql:// / zap:// / zt:// addresses do not blindly layer an inner TLS
+// handshake solely because HANZO_ZAP_TLS_* is set in the process environment
+// for other services (e.g. s3, egress, cloud); zt:// / *.zt already encrypts
+// the transport inside hanzozt, and sql+pq://*.zt layers Pure-PQ mTLS on top.
 func resolveZapTLSConfig(cfg *ZapConfig) (addr string, tlsCfg *tls.Config, err error) {
-	addr = cfg.Addr
+	addr = strings.TrimSpace(cfg.Addr)
 	explicitScheme := false
+	lower := strings.ToLower(addr)
 	switch {
-	case strings.HasPrefix(addr, "zap+purepq+zt://"):
+	case strings.HasPrefix(lower, "sql+purepq+zt://"),
+		strings.HasPrefix(lower, "sql+pq+zt://"),
+		strings.HasPrefix(lower, "zap+purepq+zt://"),
+		strings.HasPrefix(lower, "zap+pq+zt://"):
 		explicitScheme = true
-	case strings.HasPrefix(addr, "zap+pq+zt://"):
+	case strings.HasPrefix(lower, "sql+purepq://"):
+		addr = addr[len("sql+purepq://"):]
 		explicitScheme = true
-	case strings.HasPrefix(addr, "zap+purepq://"):
-		addr = strings.TrimPrefix(addr, "zap+purepq://")
+	case strings.HasPrefix(lower, "sql+pq://"):
+		addr = addr[len("sql+pq://"):]
 		explicitScheme = true
-	case strings.HasPrefix(addr, "zap+pq://"):
-		addr = strings.TrimPrefix(addr, "zap+pq://")
+	case strings.HasPrefix(lower, "sql+tls://"):
+		addr = addr[len("sql+tls://"):]
 		explicitScheme = true
+	case strings.HasPrefix(lower, "zap+purepq://"):
+		addr = addr[len("zap+purepq://"):]
+		explicitScheme = true
+	case strings.HasPrefix(lower, "zap+pq://"):
+		addr = addr[len("zap+pq://"):]
+		explicitScheme = true
+	case strings.HasPrefix(lower, "zap+tls://"):
+		addr = addr[len("zap+tls://"):]
+		explicitScheme = true
+	case strings.HasPrefix(lower, "sql://"):
+		addr = addr[len("sql://"):]
+	case strings.HasPrefix(lower, "zap://"):
+		addr = addr[len("zap://"):]
 	}
 
 	if cfg.TLSConfig != nil {
@@ -143,7 +163,7 @@ func resolveZapTLSConfig(cfg *ZapConfig) (addr string, tlsCfg *tls.Config, err e
 		return addr, cloned, nil
 	}
 
-	if !explicitScheme && !cfg.PurePQ && !hasEnvZAPTLS() {
+	if !explicitScheme && !cfg.PurePQ && !envORMZapPQ() {
 		return addr, nil, nil
 	}
 	tlsCfg, err = loadPurePQClientTLSFromEnv(cfg.ServerName)
