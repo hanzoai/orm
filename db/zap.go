@@ -84,9 +84,10 @@ type ZapConfig struct {
 	TLSConfig *tls.Config
 
 	// PurePQ fails closed unless Pure-PQ mTLS 1.3 credentials are configured
-	// (even if HANZO_ZAP_TLS_* env vars are unset). Whenever TLSConfig or
-	// HANZO_ZAP_TLS_{CERT,KEY,CA} is present, Pure-PQ mTLS 1.3 is ALWAYS used
-	// unconditionally by default without requiring any env flag.
+	// (even if HANZO_ZAP_TLS_* env vars are unset). Pure-PQ mTLS 1.3 is also
+	// enforced fail-closed when TLSConfig is set, HANZO_ORM_ZAP_PQ=true, or an
+	// explicit PQ/TLS scheme (sql+pq://, zap+pq://, zap+purepq://, sql+tls://,
+	// zap+tls://) is used.
 	PurePQ bool
 
 	// ServerName optionally overrides the TLS SNI server name (defaults to

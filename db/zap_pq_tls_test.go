@@ -109,22 +109,36 @@ func mintTestMLDSABundle(t *testing.T) (caPath, certPath, keyPath string, server
 func TestZapPurePQDialer_PositiveAndFailClosed(t *testing.T) {
 	caPath, certPath, keyPath, serverTLS := mintTestMLDSABundle(t)
 
-	// Missing env certs with zap+purepq:// MUST fail closed.
+	// Missing env certs with explicit PQ/TLS schemes or HANZO_ORM_ZAP_PQ=true MUST fail closed.
 	t.Setenv("HANZO_ZAP_TLS_CERT", "")
 	t.Setenv("HANZO_ZAP_TLS_KEY", "")
 	t.Setenv("HANZO_ZAP_TLS_CA", "")
-	if _, err := NewZapDB(&ZapConfig{Addr: "zap+purepq://127.0.0.1:9655", Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
-		t.Fatalf("expected ErrPurePQRequired without env certs, got %v", err)
+	t.Setenv("HANZO_ORM_ZAP_PQ", "")
+	for _, raw := range []string{
+		"sql+pq://127.0.0.1:9655",
+		"zap+pq://127.0.0.1:9655",
+		"zap+purepq://127.0.0.1:9655",
+		"sql+tls://127.0.0.1:9655",
+		"zap+tls://127.0.0.1:9655",
+	} {
+		if _, err := NewZapDB(&ZapConfig{Addr: raw, Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
+			t.Fatalf("%s: expected ErrPurePQRequired without env certs, got %v", raw, err)
+		}
 	}
 
-	// Partial HANZO_ZAP_TLS_* MUST fail closed (never silently fall back to plaintext).
+	// Partial HANZO_ZAP_TLS_* with explicit PQ scheme or HANZO_ORM_ZAP_PQ=true MUST fail closed.
 	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
-	if _, err := NewZapDB(&ZapConfig{Addr: "127.0.0.1:9655", Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
-		t.Fatalf("expected ErrPurePQRequired on partial HANZO_ZAP_TLS_*, got %v", err)
+	if _, err := NewZapDB(&ZapConfig{Addr: "sql+pq://127.0.0.1:9655", Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired on partial HANZO_ZAP_TLS_* with sql+pq://, got %v", err)
 	}
+	t.Setenv("HANZO_ORM_ZAP_PQ", "true")
+	if _, err := NewZapDB(&ZapConfig{Addr: "sql://127.0.0.1:9655", Backend: ZapSQL}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired on partial HANZO_ZAP_TLS_* with HANZO_ORM_ZAP_PQ=true, got %v", err)
+	}
+	t.Setenv("HANZO_ORM_ZAP_PQ", "")
 
-	// Valid ML-DSA-65 bundle unconditionally activates Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA)
-	// with ZERO opt-in env flags.
+	// Valid ML-DSA-65 bundle activates Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA)
+	// for sql+pq://, zap+pq://, and HANZO_ORM_ZAP_PQ=true.
 	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
 	t.Setenv("HANZO_ZAP_TLS_KEY", keyPath)
 	t.Setenv("HANZO_ZAP_TLS_CA", caPath)
@@ -135,30 +149,65 @@ func TestZapPurePQDialer_PositiveAndFailClosed(t *testing.T) {
 	}
 	defer ln.Close()
 
-	srvErr := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			srvErr <- err
-			return
+	dialPQ := func(t *testing.T, rawAddr string) {
+		t.Helper()
+		srvErr := make(chan error, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer c.Close()
+			tc := c.(*tls.Conn)
+			srvErr <- tc.Handshake()
+		}()
+
+		addr, tlsCfg, err := resolveZapTLSConfig(&ZapConfig{Addr: rawAddr, Backend: ZapSQL})
+		if err != nil || tlsCfg == nil {
+			t.Fatalf("resolveZapTLSConfig(%q): addr=%q cfg=%v err=%v", rawAddr, addr, tlsCfg, err)
 		}
-		defer c.Close()
-		tc := c.(*tls.Conn)
-		srvErr <- tc.Handshake()
+		conn, err := newZAPTLSDialContext(tlsCfg)(context.Background(), "tcp", addr)
+		if err != nil {
+			t.Fatalf("Pure-PQ dial(%q) failed: %v", rawAddr, err)
+		}
+		_ = conn.Close()
+		if err := <-srvErr; err != nil {
+			t.Fatalf("server Pure-PQ handshake(%q) failed: %v", rawAddr, err)
+		}
+	}
+
+	dialPQ(t, "sql+pq://"+ln.Addr().String())
+	dialPQ(t, "zap+pq://"+ln.Addr().String())
+
+	t.Setenv("HANZO_ORM_ZAP_PQ", "true")
+	dialPQ(t, "sql://"+ln.Addr().String())
+	t.Setenv("HANZO_ORM_ZAP_PQ", "")
+
+	// Plaintext TCP server MUST be rejected under sql+pq:// / zap+pq://.
+	plainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer plainLn.Close()
+	go func() {
+		for {
+			c, err := plainLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("not-tls\r\n"))
+			_ = c.Close()
+		}
 	}()
 
-	addr, tlsCfg, err := resolveZapTLSConfig(&ZapConfig{Addr: ln.Addr().String(), Backend: ZapSQL})
-	if err != nil || tlsCfg == nil {
-		t.Fatalf("resolveZapTLSConfig: addr=%q cfg=%v err=%v", addr, tlsCfg, err)
+	plainAddr, pqCfg, err := resolveZapTLSConfig(&ZapConfig{Addr: "sql+pq://" + plainLn.Addr().String(), Backend: ZapSQL})
+	if err != nil || pqCfg == nil {
+		t.Fatalf("resolveZapTLSConfig plaintext rejection test: addr=%q cfg=%v err=%v", plainAddr, pqCfg, err)
 	}
-	dialFn := newZAPTLSDialContext(tlsCfg)
-	conn, err := dialFn(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatalf("Pure-PQ dial failed: %v", err)
-	}
-	conn.Close()
-	if err := <-srvErr; err != nil {
-		t.Fatalf("server Pure-PQ handshake failed: %v", err)
+	if c, err := newZAPTLSDialContext(pqCfg)(context.Background(), "tcp", plainAddr); err == nil {
+		_ = c.Close()
+		t.Fatalf("expected plaintext server to be rejected under sql+pq://")
 	}
 
 	// Classical ECDSA P-256 server cert MUST be rejected by Pure-PQ verifier.
@@ -206,5 +255,74 @@ func TestZapPurePQDialer_PositiveAndFailClosed(t *testing.T) {
 	if c, err := newZAPTLSDialContext(badCfg)(context.Background(), "tcp", ecLn.Addr().String()); err == nil {
 		c.Close()
 		t.Fatalf("expected classical ECDSA server cert to be rejected under Pure-PQ")
+	}
+}
+
+func TestZapPlainSQLAndZT_UnaffectedByEnvZAPTLS(t *testing.T) {
+	caPath, certPath, keyPath, _ := mintTestMLDSABundle(t)
+	t.Cleanup(func() { RegisterZTDialer(nil) })
+
+	// Even when HANZO_ZAP_TLS_* is set in the pod for other PQ ZAP services
+	// (e.g. s3, egress, cloud), plain sql:// MUST NOT force an inner TLS
+	// handshake over a plaintext or hanzozt-encrypted backend.
+	t.Setenv("HANZO_ZAP_TLS_CERT", certPath)
+	t.Setenv("HANZO_ZAP_TLS_KEY", keyPath)
+	t.Setenv("HANZO_ZAP_TLS_CA", caPath)
+	t.Setenv("HANZO_ORM_ZAP_PQ", "")
+
+	addr, tlsCfg, err := resolveZapTLSConfig(&ZapConfig{
+		Addr:    "sql://sql-ha.hanzo.svc.cluster.local:9655",
+		Backend: ZapSQL,
+	})
+	if err != nil {
+		t.Fatalf("plain sql:// resolveZapTLSConfig error: %v", err)
+	}
+	if tlsCfg != nil {
+		t.Fatalf("plain sql:// unexpectedly forced TLS config when HANZO_ZAP_TLS_* is set")
+	}
+	if addr != "sql-ha.hanzo.svc.cluster.local:9655" {
+		t.Fatalf("plain sql:// addr = %q, want sql-ha.hanzo.svc.cluster.local:9655", addr)
+	}
+
+	// sql://sql-zap.zt:9655 dials cleanly via registered ZTDialFunc without inner TLS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	var dialedSvc string
+	RegisterZTDialer(func(ctx context.Context, service string) (net.Conn, error) {
+		dialedSvc = service
+		return (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	})
+
+	zdb, err := NewZapDB(&ZapConfig{
+		Addr:    "sql://sql-zap.zt:9655",
+		Backend: ZapSQL,
+	})
+	if err != nil {
+		t.Fatalf("NewZapDB(sql://sql-zap.zt:9655): %v", err)
+	}
+	defer zdb.Close()
+	if zdb.dialCtx == nil {
+		t.Fatalf("expected non-nil dialCtx for sql://sql-zap.zt:9655")
+	}
+	conn, err := zdb.dialCtx(context.Background(), "tcp", zdb.cfg.Addr)
+	if err != nil {
+		t.Fatalf("dial sql://sql-zap.zt:9655 via ZTDialFunc: %v", err)
+	}
+	_ = conn.Close()
+	if dialedSvc != "sql-zap" {
+		t.Fatalf("dialed service = %q, want sql-zap", dialedSvc)
 	}
 }
