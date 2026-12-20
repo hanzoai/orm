@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	ormdb "hanzo.ai/orm/db"
 	"github.com/valyala/fasthttp"
+	ormdb "hanzo.ai/orm/db"
 	zaphttp "zap-proto.io/http"
 )
 

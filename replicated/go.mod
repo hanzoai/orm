@@ -86,5 +86,5 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 	modernc.org/sqlite v1.51.0 // indirect
 	zap-proto.io/go v1.9.5 // indirect
-	zap-proto.io/http v0.3.13 // indirect
+	zap-proto.io/http v0.3.14 // indirect
 )

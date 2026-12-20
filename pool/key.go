@@ -246,4 +246,3 @@ func SafeSharedDSN(dsn string) (string, error) {
 	}
 	return b.String(), nil
 }
-

@@ -229,5 +229,5 @@ modernc.org/token v1.1.0 h1:Xl7Ap9dKaEs5kLoOQeQmPWevfnk/DM5qcLcYlA8ys6Y=
 modernc.org/token v1.1.0/go.mod h1:UGzOrNV1mAFSEB63lOFHIpNRUVMvYTc6yu1SMY/XTDM=
 zap-proto.io/go v1.9.5 h1:f9uO5DDh8qqF/yiosxWReZBE14IITPrId7JuY9S5ZE4=
 zap-proto.io/go v1.9.5/go.mod h1:l0sCCRTAfGh2/+oEuQ6AA0nNFRufXlQxKFOMtp0LFz0=
-zap-proto.io/http v0.3.13 h1:MGZBooWzlYnd/NmshVWy2UU++g3Vd3XD4LfQeb3rU10=
-zap-proto.io/http v0.3.13/go.mod h1:5BS7XhcZbk7MO8d8+keBOVXSvDTlLS7jpsSlrGNdItc=
+zap-proto.io/http v0.3.14 h1:hWWTsW8Sjev8lCnFp0gv5G9PC+TfD+9mty5F8sAcjro=
+zap-proto.io/http v0.3.14/go.mod h1:5BS7XhcZbk7MO8d8+keBOVXSvDTlLS7jpsSlrGNdItc=

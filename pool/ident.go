@@ -120,4 +120,3 @@ func QualifyColumn(schema, table, column string) (string, error) {
 	}
 	return qt + "." + qc, nil
 }
-

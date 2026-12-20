@@ -455,7 +455,7 @@ func extractSelectBlocks(sql string) []selectBlock {
 			// Find GROUP BY at same paren depth before end of this SELECT scope.
 			scopeEnd := findSelectScopeEnd(sql, fromPos+len("FROM"))
 			if gbPos := findKeywordAtDepthInRange(sql, fromPos+len("FROM"), scopeEnd, "GROUP"); gbPos >= 0 {
-				rest := strings.TrimSpace(sql[gbPos+len("GROUP"):scopeEnd])
+				rest := strings.TrimSpace(sql[gbPos+len("GROUP") : scopeEnd])
 				if len(rest) >= 2 && strings.EqualFold(rest[:2], "BY") && (len(rest) == 2 || !isIdentChar(rest[2])) {
 					gbStart := gbPos + len("GROUP")
 					// advance past whitespace + BY

@@ -138,7 +138,7 @@ func TestGetAllBoundedWhenLimitless(t *testing.T) {
 	// An explicit limit above the bound is the caller asking for a big page;
 	// the bound does not overrule a stated number.
 	var raw2 []json.RawMessage
-	keys2, err := db.Query("mover").Limit(ormdb.MaxGetAll + 1).GetAll(context.Background(), &raw2)
+	keys2, err := db.Query("mover").Limit(ormdb.MaxGetAll+1).GetAll(context.Background(), &raw2)
 	if err != nil {
 		t.Fatalf("explicit-limit GetAll: %v", err)
 	}

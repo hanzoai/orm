@@ -95,7 +95,7 @@ func TestSQLiteRuns(t *testing.T) {
 
 	var first, last string
 	err = db.QueryRow(
-		`SELECT ` + d.Extract("rel", "[0]") + `, ` + d.Last("rel") + ` FROM t WHERE rel = '["x","y"]'`,
+		`SELECT `+d.Extract("rel", "[0]")+`, `+d.Last("rel")+` FROM t WHERE rel = '["x","y"]'`,
 	).Scan(&first, &last)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestSQLiteRuns(t *testing.T) {
 
 	var typ, name, tbl string
 	err = db.QueryRow(
-		`SELECT type, name, tbl_name FROM ` + d.Catalog() + ` WHERE name = 't'`,
+		`SELECT type, name, tbl_name FROM `+d.Catalog()+` WHERE name = 't'`,
 	).Scan(&typ, &name, &tbl)
 	if err != nil {
 		t.Fatal(err)

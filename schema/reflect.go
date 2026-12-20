@@ -14,9 +14,9 @@ import (
 // EntityOption customizes an Entity reflected from a Go struct.
 type EntityOption func(*Entity)
 
-func WithName(name string) EntityOption { return func(e *Entity) { e.Name = name } }
+func WithName(name string) EntityOption  { return func(e *Entity) { e.Name = name } }
 func WithKind(k EntityKind) EntityOption { return func(e *Entity) { e.Kind = k } }
-func WithPlanes(p Plane) EntityOption { return func(e *Entity) { e.Planes = p } }
+func WithPlanes(p Plane) EntityOption    { return func(e *Entity) { e.Planes = p } }
 
 func WithSQL(sqlSchema, table string) EntityOption {
 	return func(e *Entity) {

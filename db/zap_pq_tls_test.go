@@ -213,14 +213,14 @@ func TestZapPurePQDialer_PositiveAndFailClosed(t *testing.T) {
 	// Classical ECDSA P-256 server cert MUST be rejected by Pure-PQ verifier.
 	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ecTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(9),
-		Subject:      pkix.Name{CommonName: "hanzo-pq-zap.internal"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"hanzo-pq-zap.internal"},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(9),
+		Subject:               pkix.Name{CommonName: "hanzo-pq-zap.internal"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{"hanzo-pq-zap.internal"},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	ecDER, _ := x509.CreateCertificate(rand.Reader, ecTmpl, ecTmpl, &ecKey.PublicKey, ecKey)
