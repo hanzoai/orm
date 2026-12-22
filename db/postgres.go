@@ -32,14 +32,11 @@ import (
 // The caller keeps the pool: its DSN, its search_path (which schema this store is),
 // its connection budget, its Close. The table is made in the schema the pool is on.
 
-// postgresDriver names the database/sql driver of pgx, whose type a *sql.DB on
+// pgxDriver names the database/sql driver type of pgx, which a *sql.DB on
 // PostgreSQL reports from Driver. It is matched by name and not by importing pgx,
 // because importing it here would charge every consumer of this package for a
 // driver it may never open: the same reason the analytics plane is its own package.
-const (
-	pgxPackage = "github.com/jackc/pgx/v5/stdlib"
-	pgxDriver  = "Driver"
-)
+const pgxDriver = "Driver"
 
 // onPostgres reports whether conn is a pgx pool.
 func onPostgres(conn *sql.DB) bool {
@@ -47,7 +44,14 @@ func onPostgres(conn *sql.DB) bool {
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t != nil && t.PkgPath() == pgxPackage && t.Name() == pgxDriver
+	return t != nil && t.Name() == pgxDriver && pgxStdlib(t.PkgPath())
+}
+
+// pgxStdlib reports whether pkg is the database/sql package of a pgx v5 module,
+// under any module path. A fork keeps pgx's tree and changes only the host and
+// owner in front of it, so the test is the tail of the path, not all of it.
+func pgxStdlib(pkg string) bool {
+	return strings.HasSuffix(pkg, "/pgx/v5/stdlib")
 }
 
 // runner is what a *sql.DB and a *sql.Tx both answer, so a statement is written
