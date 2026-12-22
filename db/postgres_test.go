@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,28 @@ func TestAdaptSQLDBReadsTheEngine(t *testing.T) {
 	}
 	if _, ok := lite.(*SQLiteDB); !ok {
 		t.Fatalf("a SQLite pool adapted to %T, want *SQLiteDB", lite)
+	}
+}
+
+type declaredPostgresDriver struct{}
+
+func (declaredPostgresDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (declaredPostgresDriver) IsPostgres() bool { return true }
+
+type declaredPostgresConnector struct{}
+
+func (declaredPostgresConnector) Connect(context.Context) (driver.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (declaredPostgresConnector) Driver() driver.Driver { return declaredPostgresDriver{} }
+
+func TestOnPostgresRecognizesWrappedDriver(t *testing.T) {
+	conn := sql.OpenDB(declaredPostgresConnector{})
+	defer conn.Close()
+	if !onPostgres(conn) {
+		t.Fatal("onPostgres must recognize proxy drivers declaring IsPostgres() == true")
 	}
 }
 

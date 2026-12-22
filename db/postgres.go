@@ -38,9 +38,15 @@ import (
 // driver it may never open: the same reason the analytics plane is its own package.
 const pgxDriver = "Driver"
 
-// onPostgres reports whether conn is a pgx pool.
+// onPostgres reports whether conn is a PostgreSQL pool: either pgx's stdlib
+// driver directly, or a proxy/wrapper driver that declares IsPostgres() == true
+// (for example a multiplexed host-session connector without importing pgx).
 func onPostgres(conn *sql.DB) bool {
-	t := reflect.TypeOf(conn.Driver())
+	d := conn.Driver()
+	if p, ok := d.(interface{ IsPostgres() bool }); ok && p.IsPostgres() {
+		return true
+	}
+	t := reflect.TypeOf(d)
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
