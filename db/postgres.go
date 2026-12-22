@@ -32,14 +32,13 @@ import (
 // The caller keeps the pool: its DSN, its search_path (which schema this store is),
 // its connection budget, its Close. The table is made in the schema the pool is on.
 
-// postgresDriver names the database/sql driver of pgx, whose type a *sql.DB on
-// PostgreSQL reports from Driver. It is matched by name and not by importing pgx,
-// because importing it here would charge every consumer of this package for a
-// driver it may never open: the same reason the analytics plane is its own package.
-const (
-	pgxPackage = "github.com/jackc/pgx/v5/stdlib"
-	pgxDriver  = "Driver"
-)
+// Cloud uses the Hanzo pgx fork. Both drivers expose stdlib.Driver, but Go
+// assigns each its own package path. Match those exact types without linking a
+// second driver or registering the same database/sql name twice.
+func pgxDriver(pkg, name string) bool {
+	return name == "Driver" && (pkg == "github.com/hanzoai/pgx/v5/stdlib" ||
+		pkg == "github.com/jackc/pgx/v5/stdlib")
+}
 
 // onPostgres reports whether conn is a pgx pool.
 func onPostgres(conn *sql.DB) bool {
@@ -47,7 +46,7 @@ func onPostgres(conn *sql.DB) bool {
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t != nil && t.PkgPath() == pgxPackage && t.Name() == pgxDriver
+	return t != nil && pgxDriver(t.PkgPath(), t.Name())
 }
 
 // runner is what a *sql.DB and a *sql.Tx both answer, so a statement is written
