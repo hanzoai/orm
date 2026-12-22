@@ -40,9 +40,14 @@ func pgxDriver(pkg, name string) bool {
 		pkg == "github.com/jackc/pgx/v5/stdlib")
 }
 
-// onPostgres reports whether conn is a pgx pool.
+// A broker may expose a PostgreSQL connection without exposing its pgx pool.
+// The driver can report its dialect without opening a connection or running SQL.
 func onPostgres(conn *sql.DB) bool {
-	t := reflect.TypeOf(conn.Driver())
+	d := conn.Driver()
+	if p, ok := d.(interface{ PostgreSQLDriver() bool }); ok {
+		return p.PostgreSQLDriver()
+	}
+	t := reflect.TypeOf(d)
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -85,7 +90,7 @@ func AdaptSQLDBSchema(conn *sql.DB, schema string) (DB, error) {
 		return nil, errors.New("db: AdaptSQLDBSchema requires a non-nil *sql.DB")
 	}
 	if !onPostgres(conn) {
-		return nil, errors.New("db: AdaptSQLDBSchema requires a PostgreSQL (pgx) *sql.DB pool")
+		return nil, errors.New("db: AdaptSQLDBSchema requires a PostgreSQL *sql.DB pool")
 	}
 	return adaptPostgresSchema(conn, schema)
 }
