@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	zaphttp "zap-proto.io/http"
 )
@@ -91,6 +92,18 @@ func (z *ZapDB) control(ctx context.Context, op string, body map[string]any) err
 	return nil
 }
 
+// insufficientPrivilege is the SQLSTATE of "must be owner" and "permission denied".
+const insufficientPrivilege = "42501"
+
+// sqlState is the SQLSTATE a non-200 reply carries, empty when it carries none.
+func sqlState(resp []byte) string {
+	var reply struct {
+		SQLState string `json:"sqlstate"`
+	}
+	_ = json.Unmarshal(resp, &reply)
+	return reply.SQLState
+}
+
 // sqlError is the error a non-200 reply from hanzo/sql stands for. A 409 is a
 // serialization failure; anything else names the operation, the status and the
 // server's message, never "not found".
@@ -138,8 +151,14 @@ func pgKindClause(kind string) string {
 //	WHERE kind = 'users' AND deleted = false
 //
 // Partial, because the table holds every kind and an insert should maintain only
-// its own kind's indexes. Idempotent: IF NOT EXISTS, and a path this process has
-// indexed is skipped. Other backends index nothing here.
+// its own kind's indexes. Idempotent: an index already there, or one this process
+// has seen, is skipped. Other backends index nothing here.
+//
+// A server's role need not own the table. An index it may not create is logged as
+// an error and left out, and the kind's queries scan until an owner creates it.
+// A missing table is an error. So is a role that cannot read and write a table
+// whose kind is indexed: a store that would answer only half of what it is asked
+// must not report ready.
 func (z *ZapDB) Index(kind string, paths []string) error {
 	if z.cfg.Backend != ZapSQL {
 		return nil
@@ -155,17 +174,66 @@ func (z *ZapDB) Index(kind string, paths []string) error {
 		if _, done := z.indexed.Load(key); done {
 			continue
 		}
-		body, _ := json.Marshal(map[string]any{"sql": pgIndexDDL(z.cfg.Collection, kind, p)})
-		status, resp, err := z.call(ctx, "/exec", body)
+		name := pgIndexName(z.cfg.Collection, kind, p)
+		there, err := z.haveIndex(ctx, name)
 		if err != nil {
 			return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
 		}
-		if status != 200 {
-			return fmt.Errorf("db: index %s.%s: %w", kind, p, sqlError("index", status, resp))
+		if !there {
+			body, _ := json.Marshal(map[string]any{"sql": pgIndexDDL(z.cfg.Collection, kind, p)})
+			status, resp, err := z.call(ctx, "/exec", body)
+			if err != nil {
+				return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
+			}
+			if status != 200 {
+				err := sqlError("index", status, resp)
+				if sqlState(resp) != insufficientPrivilege {
+					return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
+				}
+				slog.Error("orm: index missing and this role may not create it",
+					"index", name, "table", z.cfg.Collection, "err", err)
+				continue
+			}
+			// IF NOT EXISTS answers 200 for an invalid index of that name too.
+			if there, err = z.haveIndex(ctx, name); err != nil {
+				return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
+			}
+			if !there {
+				slog.Error("orm: index is invalid and must be rebuilt", "index", name, "table", z.cfg.Collection)
+				continue
+			}
 		}
 		z.indexed.Store(key, true)
 	}
 	return nil
+}
+
+// haveIndex reports whether the table already has a usable index of that name. It
+// errors when the table is not there or this role cannot read and write it.
+func (z *ZapDB) haveIndex(ctx context.Context, name string) (bool, error) {
+	body, _ := json.Marshal(map[string]any{
+		"sql": "SELECT has_table_privilege(t, 'SELECT') AND has_table_privilege(t, 'INSERT') " +
+			"AND has_table_privilege(t, 'UPDATE') AS usable, " +
+			"EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid " +
+			"WHERE i.indrelid = t AND i.indisvalid AND c.relname = $2) AS indexed " +
+			"FROM (SELECT $1::regclass AS t) s",
+		"args": []any{z.cfg.Collection, name},
+	})
+	status, resp, err := z.call(ctx, "/query", body)
+	if err != nil {
+		return false, err
+	}
+	if status != 200 {
+		return false, sqlError("index", status, resp)
+	}
+	var rows []struct{ Usable, Indexed bool }
+	if err := json.Unmarshal(resp, &rows); err != nil || len(rows) != 1 {
+		return false, fmt.Errorf("db: zap sql index: unreadable catalog reply %q", resp)
+	}
+	if !rows[0].Usable {
+		return false, fmt.Errorf("db: zap sql: this role needs SELECT, INSERT and UPDATE on %s", z.cfg.Collection)
+	}
+	return rows[0].Indexed, nil
 }
 
 // indexedPath reports whether this process has indexed path of kind (Index).
