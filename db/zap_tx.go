@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	zaphttp "zap-proto.io/http"
 )
@@ -138,8 +139,11 @@ func pgKindClause(kind string) string {
 //	WHERE kind = 'users' AND deleted = false
 //
 // Partial, because the table holds every kind and an insert should maintain only
-// its own kind's indexes. Idempotent: IF NOT EXISTS, and a path this process has
-// indexed is skipped. Other backends index nothing here.
+// its own kind's indexes. Idempotent: a path this process has indexed is skipped,
+// and an index the schema already has is looked up, never made again. IF NOT EXISTS
+// is not enough for that: the statement locks the table against writes before it
+// looks, so on a table in use every process that started stopped every writer behind
+// the longest one. Other backends index nothing here.
 func (z *ZapDB) Index(kind string, paths []string) error {
 	if z.cfg.Backend != ZapSQL {
 		return nil
@@ -155,15 +159,72 @@ func (z *ZapDB) Index(kind string, paths []string) error {
 		if _, done := z.indexed.Load(key); done {
 			continue
 		}
-		body, _ := json.Marshal(map[string]any{"sql": pgIndexDDL(z.cfg.Collection, kind, p)})
-		status, resp, err := z.call(ctx, "/exec", body)
+		have, err := z.hasIndex(ctx, pgIndexName(z.cfg.Collection, kind, p))
+		if err == nil && !have {
+			err = z.createIndex(ctx, pgIndexDDL(z.cfg.Collection, kind, p))
+		}
 		if err != nil {
 			return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
 		}
-		if status != 200 {
-			return fmt.Errorf("db: index %s.%s: %w", kind, p, sqlError("index", status, resp))
-		}
 		z.indexed.Store(key, true)
+	}
+	return nil
+}
+
+// hasIndex reports whether the schema that holds the collection has a relation of
+// this name: the question IF NOT EXISTS asks, answered from the catalog without a
+// lock on the table.
+func (z *ZapDB) hasIndex(ctx context.Context, name string) (bool, error) {
+	body, _ := json.Marshal(map[string]any{
+		"sql": `SELECT 1 AS have FROM pg_class t JOIN pg_class i ON i.relnamespace = t.relnamespace ` +
+			`WHERE t.oid = to_regclass($1) AND i.relname = $2::name`,
+		"args": []any{z.cfg.Collection, name},
+	})
+	status, resp, err := z.call(ctx, "/query", body)
+	if err != nil {
+		return false, err
+	}
+	if status != 200 {
+		return false, sqlError("index lookup", status, resp)
+	}
+	var rows []json.RawMessage
+	if err := json.Unmarshal(resp, &rows); err != nil {
+		return false, fmt.Errorf("db: zap sql index lookup: %w", err)
+	}
+	return len(rows) > 0, nil
+}
+
+// indexLockWait is how long an index waits for its lock on the table. Every write
+// that arrives meanwhile queues behind it, so it gives up rather than hold them.
+const indexLockWait = 5 * time.Second
+
+// createIndex runs ddl in a transaction of its own that waits at most indexLockWait
+// for the table. The limit is the server's: a client that stops waiting leaves its
+// statement in the queue. On a handle already in a transaction ddl joins that one,
+// whose settings are its owner's.
+func (z *ZapDB) createIndex(ctx context.Context, ddl string) error {
+	if z.inTx {
+		return z.exec(ctx, "index", ddl)
+	}
+	wait := min(indexLockWait, z.cfg.QueryTimeout)
+	return z.sqlRunInTransaction(ctx, func(tx Transaction) error {
+		t := tx.(*zapTransaction).db
+		if err := t.exec(ctx, "index", fmt.Sprintf("SET LOCAL lock_timeout = %d", wait.Milliseconds())); err != nil {
+			return err
+		}
+		return t.exec(ctx, "index", ddl)
+	}, nil)
+}
+
+// exec runs one statement that returns no rows.
+func (z *ZapDB) exec(ctx context.Context, op, stmt string) error {
+	body, _ := json.Marshal(map[string]any{"sql": stmt})
+	status, resp, err := z.call(ctx, "/exec", body)
+	if err != nil {
+		return err
+	}
+	if status != 200 {
+		return sqlError(op, status, resp)
 	}
 	return nil
 }
