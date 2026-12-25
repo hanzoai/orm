@@ -17,6 +17,9 @@ var (
 	// ormdb.ErrKindMismatch.
 	ErrKindMismatch = ormdb.ErrKindMismatch
 
+	// ErrUnconfirmed is a write whose outcome is not known: see db.ErrUnconfirmed.
+	ErrUnconfirmed = ormdb.ErrUnconfirmed
+
 	// ErrAlreadyRegistered is returned when a kind is registered twice.
 	ErrAlreadyRegistered = errors.New("orm: kind already registered")
 

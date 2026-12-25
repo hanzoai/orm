@@ -86,10 +86,19 @@ func (z *ZapDB) control(ctx context.Context, op string, body map[string]any) err
 		return err
 	}
 	if status != 200 {
+		if op == "commit" {
+			return refused(status, sqlError(op, status, resp))
+		}
 		return sqlError(op, status, resp)
 	}
 	return nil
 }
+
+// replyError is an error the server answered a statement with.
+type replyError struct{ text, state string }
+
+func (e *replyError) Error() string    { return e.text }
+func (e *replyError) SQLState() string { return e.state }
 
 // sqlError is the error a non-200 reply from hanzo/sql stands for. A 409 is a
 // serialization failure; anything else names the operation, the status and the
@@ -105,9 +114,9 @@ func sqlError(op string, status uint32, resp []byte) error {
 		msg += " (" + reply.SQLState + ")"
 	}
 	if status == 409 {
-		return fmt.Errorf("%w: zap sql %s: %s", ErrSerializationFailure, op, msg)
+		return fmt.Errorf("%w: zap sql %s: %w", ErrSerializationFailure, op, &replyError{msg, reply.SQLState})
 	}
-	return fmt.Errorf("db: zap sql %s: status %d: %s", op, status, msg)
+	return &replyError{fmt.Sprintf("db: zap sql %s: status %d: %s", op, status, msg), reply.SQLState}
 }
 
 // forUpdateKey marks a Get that locks its row for the enclosing transaction.

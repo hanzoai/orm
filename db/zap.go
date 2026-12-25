@@ -156,12 +156,10 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 	if isZT {
 		dialAddr = normAddr
 	}
-	dialCtx := newZAPDialContext(tlsCfg, ztSvc)
+	dialCtx := dialer(newZAPDialContext(tlsCfg, ztSvc))
 
 	t := zaphttp.Dial("tcp", dialAddr)
-	if dialCtx != nil {
-		t.SetDialContext(dialCtx)
-	}
+	t.SetDialContext(dialCtx)
 	t.SetReadTimeout(cfg.QueryTimeout)
 
 	cfgCopy := *cfg
@@ -174,9 +172,13 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 	}, nil
 }
 
+// writes are the paths that change something. A /query that does is sent with
+// write.
+var writes = map[string]bool{"/exec": true, "/insert": true, "/update": true, "/set": true, "/cmd": true}
+
 // call executes one request/response exchange (exchange, without its retry flag).
 func (z *ZapDB) call(ctx context.Context, path string, body []byte) (uint32, []byte, error) {
-	status, resp, _, err := z.exchange(ctx, path, body)
+	status, resp, _, err := z.exchange(ctx, path, body, writes[path] && !z.inTx || path == "/commit")
 	return status, resp, err
 }
 
@@ -189,14 +191,33 @@ func (z *ZapDB) call(ctx context.Context, path string, body []byte) (uint32, []b
 // write here is safe to send twice (a put is an upsert, a delete marks a row) but a
 // create-if-absent, which reads `retried` to tell its own row from another's.
 // Inside a transaction the transaction is retried instead (zap_tx.go).
-func (z *ZapDB) exchange(ctx context.Context, path string, body []byte) (uint32, []byte, bool, error) {
-	status, resp, err := z.callOnce(ctx, path, body)
-	if err == nil || z.inTx || z.cfg.Backend != ZapSQL || !connectionLost(err) || ctx.Err() != nil {
-		return status, resp, false, err
+//
+// A write that was sent and not answered is ErrUnconfirmed, whether that was the
+// first send or the second: inside a transaction only the commit can be, since a
+// statement before it is rolled back with its connection.
+func (z *ZapDB) exchange(ctx context.Context, path string, body []byte, write bool) (uint32, []byte, bool, error) {
+	// A deadline that passed before anything was sent says nothing of a write.
+	if err := ctx.Err(); err != nil {
+		return 0, nil, false, err
 	}
-	z.transport.CloseIdleConnections()
-	status, resp, err = z.callOnce(ctx, path, body)
-	return status, resp, true, err
+	status, resp, err := z.callOnce(ctx, path, body)
+	if err == nil {
+		return status, resp, false, nil
+	}
+	arrived := sent(err) && !errors.Is(err, errZapClosed)
+	retried := false
+	if !z.inTx && z.cfg.Backend == ZapSQL && connectionLost(err) && ctx.Err() == nil {
+		z.transport.CloseIdleConnections()
+		retried = true
+		if status, resp, err = z.callOnce(ctx, path, body); err == nil {
+			return status, resp, true, nil
+		}
+		arrived = arrived || sent(err)
+	}
+	if write && arrived {
+		err = unconfirmed{err}
+	}
+	return status, resp, retried, err
 }
 
 // connectionLost reports whether err is a connection that ended under a request,
@@ -473,7 +494,7 @@ func (z *ZapDB) sqlPut(ctx context.Context, key Key, src any) (Key, error) {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, sqlError("put", status, resp)
+		return nil, refused(status, sqlError("put", status, resp))
 	}
 	return key, nil
 }
@@ -504,12 +525,12 @@ func (z *ZapDB) sqlCreateIfAbsent(ctx context.Context, key Key, src any) (bool, 
 			RETURNING id`, z.cfg.Collection, z.cfg.Collection, z.cfg.Collection),
 		"args": []any{key.StringID(), key.Kind(), string(data), now, now},
 	})
-	status, resp, retried, err := z.exchange(ctx, "/query", body)
+	status, resp, retried, err := z.exchange(ctx, "/query", body, !z.inTx)
 	if err != nil {
 		return false, err
 	}
 	if status != 200 {
-		return false, sqlError("create-if-absent", status, resp)
+		return false, refused(status, sqlError("create-if-absent", status, resp))
 	}
 	created, err := zapRowsReturned(resp)
 	if err != nil || created || !retried {
@@ -556,7 +577,7 @@ func (z *ZapDB) sqlDelete(ctx context.Context, key Key) error {
 		return err
 	}
 	if status != 200 {
-		return sqlError("delete", status, resp)
+		return refused(status, sqlError("delete", status, resp))
 	}
 	return nil
 }
