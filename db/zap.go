@@ -78,6 +78,12 @@ type ZapConfig struct {
 
 	// QueryTimeout is the per-query timeout (default 30s).
 	QueryTimeout time.Duration
+	// ReadTimeout is the shorter limit of a read outside a transaction: a get, a
+	// listing, a count or a sum. A read changes nothing, so giving up on one is
+	// safe, and a server that accepts and says nothing is noticed sooner. Writes,
+	// and everything inside a transaction, keep QueryTimeout. Zero is
+	// QueryTimeout.
+	ReadTimeout time.Duration
 
 	// TLSConfig optionally provides explicit TLS credentials; always pinned
 	// unconditionally to Pure-PQ TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA).
@@ -247,11 +253,19 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 	return uint32(resp.StatusCode()), out, nil
 }
 
+// readTimeout is the limit of one read.
+func (z *ZapDB) readTimeout() time.Duration {
+	if z.inTx || z.cfg.ReadTimeout <= 0 {
+		return z.cfg.QueryTimeout
+	}
+	return z.cfg.ReadTimeout
+}
+
 func (z *ZapDB) Get(ctx context.Context, key Key, dst any) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, z.cfg.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, z.readTimeout())
 	defer cancel()
 
 	switch z.cfg.Backend {
@@ -839,7 +853,7 @@ func (q *zapQuery) GetAll(ctx context.Context, dst any) ([]Key, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, q.db.cfg.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, q.db.readTimeout())
 	defer cancel()
 
 	switch q.db.cfg.Backend {
@@ -873,7 +887,7 @@ func (q *zapQuery) Count(ctx context.Context) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, q.db.cfg.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, q.db.readTimeout())
 	defer cancel()
 
 	sql, args := q.buildSQL("COUNT(*) as count")
@@ -924,7 +938,7 @@ func (q *zapQuery) reduce(ctx context.Context, field string) (float64, int, erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, q.db.cfg.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, q.db.readTimeout())
 	defer cancel()
 
 	expr := jsonField(field)
