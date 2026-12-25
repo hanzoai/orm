@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
+	"strings"
 
 	zaphttp "zap-proto.io/http"
 )
@@ -198,34 +200,90 @@ func pgKindClause(kind string) string {
 //	WHERE kind = 'users' AND deleted = false
 //
 // Partial, because the table holds every kind and an insert should maintain only
-// its own kind's indexes. Idempotent: IF NOT EXISTS, and a path this process has
-// indexed is skipped. Other backends index nothing here.
+// its own kind's indexes.
+//
+// The catalog is read first, once for all the paths: CREATE INDEX locks the table
+// against writes before it looks whether the name is taken, so an index that is
+// there and valid is left alone. A missing one is created. One that is there and
+// invalid (a concurrent build that did not finish) serves no statement and is not
+// replaced here: it is logged once, to be rebuilt by hand. A path this process
+// has indexed is skipped. Other backends index nothing here.
 func (z *ZapDB) Index(kind string, paths []string) error {
 	if z.cfg.Backend != ZapSQL {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), z.cfg.QueryTimeout)
 	defer cancel()
+	var want []string
 	for _, p := range paths {
 		p = ToJSONFieldName(p)
-		if p == "" {
-			continue
+		if _, done := z.indexed.Load(kind + "\x00" + p); p != "" && !done {
+			want = append(want, p)
 		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	valid, err := z.indexes(ctx, kind, want)
+	if err != nil {
+		return fmt.Errorf("db: index %s: %w", kind, err)
+	}
+	for _, p := range want {
 		key := kind + "\x00" + p
-		if _, done := z.indexed.Load(key); done {
+		name := pgIndexName(z.cfg.Collection, kind, p)
+		ok, there := valid[name]
+		if there && !ok {
+			if _, said := z.indexed.LoadOrStore("invalid\x00"+key, true); !said {
+				slog.Error("db: an index is invalid and unused; rebuild it", "index", name, "table", z.cfg.Collection)
+			}
 			continue
 		}
-		body, _ := json.Marshal(map[string]any{"sql": pgIndexDDL(z.cfg.Collection, kind, p)})
-		status, resp, err := z.call(ctx, "/exec", body)
-		if err != nil {
-			return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
-		}
-		if status != 200 {
-			return fmt.Errorf("db: index %s.%s: %w", kind, p, z.sqlError("index", status, resp))
+		if !there {
+			body, _ := json.Marshal(map[string]any{"sql": pgIndexDDL(z.cfg.Collection, kind, p)})
+			status, resp, err := z.call(ctx, "/exec", body)
+			if err != nil {
+				return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
+			}
+			if status != 200 {
+				return fmt.Errorf("db: index %s.%s: %w", kind, p, z.sqlError("index", status, resp))
+			}
 		}
 		z.indexed.Store(key, true)
 	}
 	return nil
+}
+
+// indexes is which of the indexes of kind's paths the table has, by name, and
+// whether each is valid. It reads the catalog and locks nothing of the table.
+func (z *ZapDB) indexes(ctx context.Context, kind string, paths []string) (map[string]bool, error) {
+	args := []any{z.cfg.Collection}
+	marks := make([]string, len(paths))
+	for i, p := range paths {
+		args = append(args, pgIndexName(z.cfg.Collection, kind, p))
+		marks[i] = fmt.Sprintf("$%d", i+2)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"sql": "SELECT c.relname AS name, i.indisvalid::text AS valid FROM pg_index i " +
+			"JOIN pg_class c ON c.oid = i.indexrelid " +
+			"WHERE i.indrelid = to_regclass($1) AND c.relname IN (" + strings.Join(marks, ", ") + ")",
+		"args": args,
+	})
+	status, resp, err := z.call(ctx, "/query", body)
+	if err != nil {
+		return nil, err
+	}
+	if status != 200 {
+		return nil, z.sqlError("index", status, resp)
+	}
+	var rows []struct{ Name, Valid string }
+	if err := json.Unmarshal(resp, &rows); err != nil {
+		return nil, fmt.Errorf("decode reply: %w", err)
+	}
+	valid := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		valid[row.Name] = row.Valid == "true" || row.Valid == "t"
+	}
+	return valid, nil
 }
 
 // indexedPath reports whether this process has indexed path of kind (Index).
