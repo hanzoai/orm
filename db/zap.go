@@ -84,6 +84,11 @@ type ZapConfig struct {
 	// and everything inside a transaction, keep QueryTimeout. Zero is
 	// QueryTimeout.
 	ReadTimeout time.Duration
+	// Report, when set, is given every error of a statement in full, and the
+	// error returned says no more than that the statement did not complete, so
+	// that a program which passes error text to its callers passes none of the
+	// database's. errors.Is, errors.As and the SQLState still see the cause.
+	Report func(error)
 
 	// TLSConfig optionally provides explicit TLS credentials; always pinned
 	// unconditionally to Pure-PQ TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA).
@@ -214,6 +219,7 @@ func (z *ZapDB) exchange(ctx context.Context, path string, body []byte, write bo
 		}
 		arrived = arrived || sent(err)
 	}
+	err = z.hide(err, "db: the database did not answer")
 	if write && arrived {
 		err = unconfirmed{err}
 	}
@@ -263,7 +269,8 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 			// transaction that lost it before /commit wrote nothing and may run
 			// again. One that lost it during /commit may have committed: that
 			// stays an error.
-			return 0, nil, fmt.Errorf("%w: zap call %s: transaction connection lost: %v", ErrSerializationFailure, path, err)
+			err = z.hide(fmt.Errorf("zap call %s: transaction connection lost: %w", path, err), "zap call "+path+": transaction connection lost")
+			return 0, nil, fmt.Errorf("%w: %v", ErrSerializationFailure, err)
 		}
 		return 0, nil, fmt.Errorf("db: zap call %s: %w", path, err)
 	}
@@ -459,7 +466,7 @@ func (z *ZapDB) sqlGet(ctx context.Context, key Key, dst any) error {
 		return err
 	}
 	if status != 200 {
-		return sqlError("get", status, resp)
+		return z.sqlError("get", status, resp)
 	}
 	return z.unmarshalSQLRows(resp, dst)
 }
@@ -494,7 +501,7 @@ func (z *ZapDB) sqlPut(ctx context.Context, key Key, src any) (Key, error) {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, refused(status, sqlError("put", status, resp))
+		return nil, refused(status, z.sqlError("put", status, resp))
 	}
 	return key, nil
 }
@@ -530,7 +537,7 @@ func (z *ZapDB) sqlCreateIfAbsent(ctx context.Context, key Key, src any) (bool, 
 		return false, err
 	}
 	if status != 200 {
-		return false, refused(status, sqlError("create-if-absent", status, resp))
+		return false, refused(status, z.sqlError("create-if-absent", status, resp))
 	}
 	created, err := zapRowsReturned(resp)
 	if err != nil || created || !retried {
@@ -577,7 +584,7 @@ func (z *ZapDB) sqlDelete(ctx context.Context, key Key) error {
 		return err
 	}
 	if status != 200 {
-		return refused(status, sqlError("delete", status, resp))
+		return refused(status, z.sqlError("delete", status, resp))
 	}
 	return nil
 }
@@ -918,7 +925,7 @@ func (q *zapQuery) Count(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	if status != 200 {
-		return 0, sqlError("count", status, resp)
+		return 0, q.db.sqlError("count", status, resp)
 	}
 	var rows []map[string]any
 	if err := json.Unmarshal(resp, &rows); err != nil {
@@ -971,7 +978,7 @@ func (q *zapQuery) reduce(ctx context.Context, field string) (float64, int, erro
 		return 0, 0, err
 	}
 	if status != 200 {
-		return 0, 0, sqlError("reduce", status, resp)
+		return 0, 0, q.db.sqlError("reduce", status, resp)
 	}
 	var rows []map[string]any
 	if err := json.Unmarshal(resp, &rows); err != nil {
@@ -1120,7 +1127,7 @@ func (q *zapQuery) sqlGetAll(ctx context.Context, dst any) ([]Key, error) {
 		return nil, err
 	}
 	if status != 200 {
-		return nil, sqlError("query", status, resp)
+		return nil, q.db.sqlError("query", status, resp)
 	}
 
 	var rows []map[string]any

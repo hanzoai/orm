@@ -87,9 +87,9 @@ func (z *ZapDB) control(ctx context.Context, op string, body map[string]any) err
 	}
 	if status != 200 {
 		if op == "commit" {
-			return refused(status, sqlError(op, status, resp))
+			return refused(status, z.sqlError(op, status, resp))
 		}
-		return sqlError(op, status, resp)
+		return z.sqlError(op, status, resp)
 	}
 	return nil
 }
@@ -103,7 +103,7 @@ func (e *replyError) SQLState() string { return e.state }
 // sqlError is the error a non-200 reply from hanzo/sql stands for. A 409 is a
 // serialization failure; anything else names the operation, the status and the
 // server's message, never "not found".
-func sqlError(op string, status uint32, resp []byte) error {
+func (z *ZapDB) sqlError(op string, status uint32, resp []byte) error {
 	var reply struct {
 		Error    string `json:"error"`
 		SQLState string `json:"sqlstate"`
@@ -113,11 +113,32 @@ func sqlError(op string, status uint32, resp []byte) error {
 	if reply.SQLState != "" {
 		msg += " (" + reply.SQLState + ")"
 	}
+	full := fmt.Sprintf("db: zap sql %s: status %d: %s", op, status, msg)
+	var err error = &replyError{full, reply.SQLState}
+	err = z.hide(err, fmt.Sprintf("db: zap sql %s: status %d", op, status))
 	if status == 409 {
-		return fmt.Errorf("%w: zap sql %s: %w", ErrSerializationFailure, op, &replyError{msg, reply.SQLState})
+		return fmt.Errorf("%w: %w", ErrSerializationFailure, err)
 	}
-	return &replyError{fmt.Sprintf("db: zap sql %s: status %d: %s", op, status, msg), reply.SQLState}
+	return err
 }
+
+// hide reports err and returns it saying only text, when the store has a
+// Report; else err as it is.
+func (z *ZapDB) hide(err error, text string) error {
+	if z.cfg.Report == nil {
+		return err
+	}
+	z.cfg.Report(err)
+	return hidden{err, text}
+}
+
+type hidden struct {
+	err  error
+	text string
+}
+
+func (h hidden) Error() string { return h.text }
+func (h hidden) Unwrap() error { return h.err }
 
 // forUpdateKey marks a Get that locks its row for the enclosing transaction.
 type forUpdateKey struct{}
@@ -170,7 +191,7 @@ func (z *ZapDB) Index(kind string, paths []string) error {
 			return fmt.Errorf("db: index %s.%s: %w", kind, p, err)
 		}
 		if status != 200 {
-			return fmt.Errorf("db: index %s.%s: %w", kind, p, sqlError("index", status, resp))
+			return fmt.Errorf("db: index %s.%s: %w", kind, p, z.sqlError("index", status, resp))
 		}
 		z.indexed.Store(key, true)
 	}

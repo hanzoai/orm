@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,5 +160,37 @@ func TestZapInATransactionOnlyTheCommitIsUnconfirmed(t *testing.T) {
 			return err
 		}, &TransactionOptions{MaxAttempts: 1})
 		unknown(t, "silent or dropped at "+c.at, err, c.unknown)
+	}
+}
+
+// With a Report the database's words and addresses go there and nowhere else,
+// and the error still says what kind it is.
+func TestZapReportKeepsTheDatabaseTextOutOfTheError(t *testing.T) {
+	for how, act := range map[string]func(string, *fasthttp.RequestCtx, *trackedListener, <-chan struct{}){
+		"silent": silence, "dropped": drop,
+		"refused": func(_ string, c *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
+			c.SetStatusCode(500)
+			c.SetBodyString(`{"error":"relation secret_table","sqlstate":"08007"}`)
+		},
+	} {
+		z, _ := server(t, act)
+		var reported []string
+		z.cfg.Report = func(err error) { reported = append(reported, err.Error()) }
+		var got map[string]any
+		errs := map[string]error{"get": z.Get(context.Background(), z.NewKey("k", "k1", 0, nil), &got)}
+		for name, write := range writesOf(z) {
+			errs[name] = write()
+		}
+		for name, err := range errs {
+			if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "127.0.0.1") {
+				t.Errorf("%s %s: %v", how, name, err)
+			}
+			if name != "get" {
+				unknown(t, how+" "+name, err, true)
+			}
+		}
+		if len(reported) == 0 {
+			t.Errorf("%s: nothing reported", how)
+		}
 	}
 }
