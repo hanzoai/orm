@@ -194,3 +194,45 @@ func TestZapReportKeepsTheDatabaseTextOutOfTheError(t *testing.T) {
 		}
 	}
 }
+
+// The datastore quotes the statement in its messages, so only the code of one is
+// reported.
+func TestZapReportOfADatastoreErrorIsItsCode(t *testing.T) {
+	for _, body := range []string{
+		`{"error":"Code: 62. DB::Exception: Syntax error near 'secret-value'"}`,
+		`{"error":"near 'secret-value'","code":62}`,
+	} {
+		z, _ := server(t, func(_ string, c *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
+			c.SetStatusCode(400)
+			c.SetBodyString(body)
+		})
+		z.cfg.Backend = ZapDatastore
+		var reported []string
+		z.cfg.Report = func(err error) { reported = append(reported, err.Error()) }
+		err := z.sqlError("put", 400, []byte(body))
+		if len(reported) != 1 || reported[0] != "db: zap sql put: status 400: code 62" || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%q %v", reported, err)
+		}
+	}
+}
+
+// A connection lost inside a transaction is reported once.
+func TestZapALostTransactionIsReportedOnce(t *testing.T) {
+	z, _ := server(t, func(path string, c *fasthttp.RequestCtx, tl *trackedListener, _ <-chan struct{}) {
+		if path == "/exec" {
+			tl.dropAll()
+			return
+		}
+		c.SetStatusCode(200)
+		c.SetBodyString(`[]`)
+	})
+	reports := 0
+	z.cfg.Report = func(error) { reports++ }
+	err := z.RunInTransaction(context.Background(), func(tx Transaction) error {
+		_, err := tx.Put(z.NewKey("k", "k1", 0, nil), map[string]any{"name": "one"})
+		return err
+	}, &TransactionOptions{MaxAttempts: 1})
+	if !errors.Is(err, ErrSerializationFailure) || reports != 1 {
+		t.Errorf("%d reports, %v", reports, err)
+	}
+}

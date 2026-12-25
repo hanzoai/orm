@@ -270,7 +270,7 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 			// again. One that lost it during /commit may have committed: that
 			// stays an error.
 			err = z.hide(fmt.Errorf("zap call %s: transaction connection lost: %w", path, err), "zap call "+path+": transaction connection lost")
-			return 0, nil, fmt.Errorf("%w: %v", ErrSerializationFailure, err)
+			return 0, nil, fmt.Errorf("%w: %w", ErrSerializationFailure, err)
 		}
 		return 0, nil, fmt.Errorf("db: zap call %s: %w", path, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 
 	zaphttp "zap-proto.io/http"
 )
@@ -115,17 +116,46 @@ func (z *ZapDB) sqlError(op string, status uint32, resp []byte) error {
 	}
 	full := fmt.Sprintf("db: zap sql %s: status %d: %s", op, status, msg)
 	var err error = &replyError{full, reply.SQLState}
-	err = z.hide(err, fmt.Sprintf("db: zap sql %s: status %d", op, status))
+	short := fmt.Sprintf("db: zap sql %s: status %d", op, status)
+	if z.cfg.Report != nil {
+		said := err
+		// The datastore's messages quote the statement, and with it the values of
+		// a row, so only the code of one is reported.
+		if z.cfg.Backend == ZapDatastore {
+			said = errors.New(short + datastoreCode(resp, reply.Error))
+		}
+		z.cfg.Report(said)
+		err = hidden{err, short}
+	}
 	if status == 409 {
 		return fmt.Errorf("%w: %w", ErrSerializationFailure, err)
 	}
 	return err
 }
 
+// leading is the code a datastore message opens with.
+var leading = regexp.MustCompile(`^Code: (\d+)`)
+
+// datastoreCode is ": code N" for the error code of a datastore reply, from its
+// code field or else the start of its message, and "" when there is none.
+func datastoreCode(resp []byte, message string) string {
+	var reply struct {
+		Code json.Number `json:"code"`
+	}
+	if json.Unmarshal(resp, &reply) == nil && reply.Code != "" {
+		return ": code " + reply.Code.String()
+	}
+	if m := leading.FindStringSubmatch(message); m != nil {
+		return ": code " + m[1]
+	}
+	return ""
+}
+
 // hide reports err and returns it saying only text, when the store has a
-// Report; else err as it is.
+// Report; else err as it is. An error already reported is not reported again.
 func (z *ZapDB) hide(err error, text string) error {
-	if z.cfg.Report == nil {
+	var done hidden
+	if z.cfg.Report == nil || errors.As(err, &done) {
 		return err
 	}
 	z.cfg.Report(err)
