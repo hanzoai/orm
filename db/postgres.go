@@ -384,23 +384,34 @@ func (db *PostgresDB) GetMulti(ctx context.Context, keys []Key, dst any) error {
 		return nil
 	}
 
-	pairs := make([]string, len(keys))
+	var b strings.Builder
+	b.Grow(80 + len(keys)*12)
+	b.WriteString("SELECT id, data FROM ")
+	b.WriteString(db.table())
+	b.WriteString(" WHERE (id, kind) IN (")
 	args := make([]any, len(keys)*2)
+	var tmp [20]byte
 	for i, k := range keys {
-		pairs[i] = fmt.Sprintf("($%d, $%d)", i*2+1, i*2+2)
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("($")
+		b.Write(strconv.AppendInt(tmp[:0], int64(i*2+1), 10))
+		b.WriteString(", $")
+		b.Write(strconv.AppendInt(tmp[:0], int64(i*2+2), 10))
+		b.WriteByte(')')
 		args[i*2] = k.Encode()
 		args[i*2+1] = k.Kind()
 	}
+	b.WriteString(") AND NOT deleted")
 
-	rows, err := db.conn.QueryContext(ctx,
-		`SELECT id, data FROM `+db.table()+` WHERE (id, kind) IN (`+strings.Join(pairs, ", ")+`) AND NOT deleted`,
-		args...)
+	rows, err := db.conn.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
-	found := make(map[string][]byte)
+	found := make(map[string][]byte, len(keys))
 	for rows.Next() {
 		var id string
 		var data []byte
@@ -820,118 +831,234 @@ func (q *pgQuery) Run(ctx context.Context) Iterator {
 }
 
 func (q *pgQuery) buildSQL() (string, []any) {
-	where, args := q.buildWhere()
-	sel := "id, data"
+	var b strings.Builder
+	b.Grow(192)
+	b.WriteString("SELECT ")
 	if q.distinct {
-		sel = "DISTINCT " + sel
+		b.WriteString("DISTINCT ")
 	}
-	return `SELECT ` + sel + ` FROM ` + q.db.table() + ` WHERE ` + where + q.buildOrderBy() + q.buildLimitOffset(), args
+	b.WriteString("id, data FROM ")
+	b.WriteString(q.db.table())
+	b.WriteString(" WHERE ")
+	args := q.writeWhere(&b)
+	q.writeOrderBy(&b)
+	q.writeLimitOffset(&b)
+	return b.String(), args
 }
 
 // buildWhere is the WHERE clause of every statement over q and its arguments. It
 // opens with the kind as a literal, so the kind's partial indexes apply.
 func (q *pgQuery) buildWhere() (string, []any) {
-	conditions := []string{pgKindClause(q.kind)}
+	var b strings.Builder
+	b.Grow(128)
+	args := q.writeWhere(&b)
+	return b.String(), args
+}
+
+func (q *pgQuery) writeWhere(b *strings.Builder) []any {
+	b.WriteString("kind = ")
+	writeKindLiteral(b, q.kind)
+	b.WriteString(" AND deleted = false")
+
+	argCap := len(q.filters)
+	if q.ancestor != nil {
+		argCap++
+	}
+	if q.after != nil && *q.after != "" {
+		argCap++
+	}
+	if q.startCursor != nil {
+		argCap++
+	}
+	if q.endCursor != nil {
+		argCap++
+	}
 	var args []any
-	mark := func(v any) string {
+	if argCap > 0 {
+		args = make([]any, 0, argCap)
+	}
+	var numBuf [20]byte
+	writeMark := func(v any) {
 		args = append(args, v)
-		return "$" + strconv.Itoa(len(args))
+		b.WriteByte('$')
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(args)), 10))
 	}
 
 	if q.ancestor != nil {
-		conditions = append(conditions, "parent_id = "+mark(q.ancestor.Encode()))
+		b.WriteString(" AND parent_id = ")
+		writeMark(q.ancestor.Encode())
+	}
+
+	var normBuf [8]string
+	var normFields []string
+	if len(q.filters) > 0 {
+		if len(q.filters) <= len(normBuf) {
+			normFields = normBuf[:len(q.filters)]
+		} else {
+			normFields = make([]string, len(q.filters))
+		}
+		for i, f := range q.filters {
+			normFields[i] = ToJSONFieldName(f.Field)
+		}
 	}
 
 	indexed := q.db.indexedPaths(q.kind)
-	drive := q.driving(indexed)
+	drive := q.drivingNorm(normFields, indexed)
 	for i, f := range q.filters {
-		conditions = append(conditions, condition(f, mark, indexed[ToJSONFieldName(f.Field)] && i != drive))
+		b.WriteString(" AND ")
+		writePGCondition(b, f, normFields[i], writeMark, indexed[normFields[i]] && i != drive)
 	}
 
 	if q.after != nil && *q.after != "" {
-		conditions = append(conditions, "id > "+mark(*q.after))
+		b.WriteString(" AND id > ")
+		writeMark(*q.after)
 	}
 	if q.startCursor != nil {
-		conditions = append(conditions, "id >= "+mark(q.startCursor.ID))
+		b.WriteString(" AND id >= ")
+		writeMark(q.startCursor.ID)
 	}
 	if q.endCursor != nil {
-		conditions = append(conditions, "id < "+mark(q.endCursor.ID))
+		b.WriteString(" AND id < ")
+		writeMark(q.endCursor.ID)
 	}
-	return strings.Join(conditions, " AND "), args
+	return args
 }
 
-// driving is the filter whose index a statement uses: the last equality on an
-// indexed path that is read as text, because an index is over the text of a field
-// and a number is compared as one.
-func (q *pgQuery) driving(indexed map[string]bool) int {
+func (q *pgQuery) drivingNorm(normFields []string, indexed map[string]bool) int {
+	if len(indexed) == 0 {
+		return -1
+	}
 	pick := -1
 	for i, f := range q.filters {
-		if f.Op == "=" && f.Value != nil && !zeroEquality(f) && !numeric(f.Value) && indexed[ToJSONFieldName(f.Field)] {
+		if f.Op == "=" && f.Value != nil && !zeroEquality(f) && !numeric(f.Value) && indexed[normFields[i]] {
 			pick = i
 		}
 	}
 	return pick
 }
 
-// condition is one filter, in the terms SQLite's json_extract gives it:
-//
-//   - a nil value asks about absence (the field is missing or null);
-//   - false and 0 find a record that has no value there too, so a record written
-//     before a flag existed reads as not set;
-//   - a number is compared as a number, and a value that is not one contributes
-//     nothing rather than failing the statement;
-//   - anything else is compared as the text the document holds, a bool as true or
-//     false, and a range of text by its bytes.
-//
-// demote writes an equality on an indexed field so that no index serves it, when
-// another filter's index is the one the statement should use.
-func condition(f QueryFilter, mark func(any) string, demote bool) string {
-	text := jsonField(f.Field)
+func writeJSONFieldNorm(b *strings.Builder, name string) {
+	if strings.IndexByte(name, '.') < 0 {
+		b.WriteString("data->>'")
+		b.WriteString(name)
+		b.WriteByte('\'')
+		return
+	}
+	b.WriteString("data#>>'{")
+	for i := 0; i < len(name); i++ {
+		if name[i] == '.' {
+			b.WriteByte(',')
+		} else {
+			b.WriteByte(name[i])
+		}
+	}
+	b.WriteString("}'")
+}
+
+func writeJSONValueNorm(b *strings.Builder, name string) {
+	if strings.IndexByte(name, '.') < 0 {
+		b.WriteString("data->'")
+		b.WriteString(name)
+		b.WriteByte('\'')
+		return
+	}
+	b.WriteString("data#>'{")
+	for i := 0; i < len(name); i++ {
+		if name[i] == '.' {
+			b.WriteByte(',')
+		} else {
+			b.WriteByte(name[i])
+		}
+	}
+	b.WriteString("}'")
+}
+
+func writePGUnset(b *strings.Builder, name string) {
+	b.WriteByte('(')
+	writeJSONValueNorm(b, name)
+	b.WriteString(" IS NULL OR ")
+	writeJSONValueNorm(b, name)
+	b.WriteString(" IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb))")
+}
+
+func writePGJSONNumber(b *strings.Builder, name string) {
+	b.WriteString("(CASE WHEN jsonb_typeof(")
+	writeJSONValueNorm(b, name)
+	b.WriteString(") = 'number' THEN (")
+	writeJSONValueNorm(b, name)
+	b.WriteString(")::double precision END)")
+}
+
+func writePGCondition(b *strings.Builder, f QueryFilter, name string, writeMark func(any), demote bool) {
 	switch v := f.Value.(type) {
 	case nil:
-		return absence(text, f.Op)
+		switch f.Op {
+		case "=", "==":
+			writeJSONFieldNorm(b, name)
+			b.WriteString(" IS NULL")
+		case "!=", "<>":
+			writeJSONFieldNorm(b, name)
+			b.WriteString(" IS NOT NULL")
+		default:
+			b.WriteString("1 = 0")
+		}
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		if zeroEquality(f) {
-			return unset(f.Field)
+			writePGUnset(b, name)
+			return
 		}
-		return fmt.Sprintf("%s %s %s::double precision", jsonNumber(f.Field), f.Op, mark(float(v)))
+		writePGJSONNumber(b, name)
+		b.WriteByte(' ')
+		b.WriteString(f.Op)
+		b.WriteByte(' ')
+		writeMark(float(v))
+		b.WriteString("::double precision")
 	case bool:
 		if zeroEquality(f) {
-			return unset(f.Field)
+			writePGUnset(b, name)
+			return
 		}
-		return fmt.Sprintf("%s %s %s", text, f.Op, mark(strconv.FormatBool(v)))
+		writeJSONFieldNorm(b, name)
+		b.WriteByte(' ')
+		b.WriteString(f.Op)
+		b.WriteByte(' ')
+		writeMark(strconv.FormatBool(v))
 	default:
 		arg := asText(v)
 		switch {
 		case f.Op == "=" && demote:
-			return fmt.Sprintf("(%s || '') = %s", text, mark(arg))
+			b.WriteByte('(')
+			writeJSONFieldNorm(b, name)
+			b.WriteString(" || '') = ")
+			writeMark(arg)
 		case f.Op == "=" || f.Op == "!=":
-			return fmt.Sprintf("%s %s %s", text, f.Op, mark(arg))
+			writeJSONFieldNorm(b, name)
+			b.WriteByte(' ')
+			b.WriteString(f.Op)
+			b.WriteByte(' ')
+			writeMark(arg)
 		default:
-			return fmt.Sprintf(`%s COLLATE "C" %s %s`, text, f.Op, mark(arg))
+			writeJSONFieldNorm(b, name)
+			b.WriteString(` COLLATE "C" `)
+			b.WriteString(f.Op)
+			b.WriteByte(' ')
+			writeMark(arg)
 		}
 	}
 }
 
-// unset holds where a field is absent, null, false or zero.
-func unset(field string) string {
-	v := jsonValue(field)
-	return fmt.Sprintf("(%s IS NULL OR %s IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb))", v, v)
-}
-
 // jsonValue reads one field of a stored document as jsonb.
 func jsonValue(path string) string {
-	name := ToJSONFieldName(path)
-	if !strings.Contains(name, ".") {
-		return fmt.Sprintf("data->'%s'", name)
-	}
-	return fmt.Sprintf("data#>'{%s}'", strings.ReplaceAll(name, ".", ","))
+	var b strings.Builder
+	writeJSONValueNorm(&b, ToJSONFieldName(path))
+	return b.String()
 }
 
 // jsonNumber reads one field as a number, null where it holds anything else.
 func jsonNumber(path string) string {
-	v := jsonValue(path)
-	return fmt.Sprintf("(CASE WHEN jsonb_typeof(%s) = 'number' THEN (%s)::double precision END)", v, v)
+	var b strings.Builder
+	writePGJSONNumber(&b, ToJSONFieldName(path))
+	return b.String()
 }
 
 // float is a number as the double precision a comparison binds.
@@ -941,6 +1068,18 @@ func float(v any) float64 {
 		return float64(n)
 	case float64:
 		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case int32:
+		return float64(n)
+	case uint:
+		return float64(n)
+	case uint64:
+		return float64(n)
+	case uint32:
+		return float64(n)
 	default:
 		rv := reflect.ValueOf(v)
 		if rv.CanUint() {
@@ -964,34 +1103,54 @@ func asText(v any) string {
 	}
 }
 
+func (q *pgQuery) writeOrderBy(b *strings.Builder) {
+	if q.after != nil {
+		b.WriteString(" ORDER BY id ASC")
+		return
+	}
+	if len(q.orders) == 0 {
+		return
+	}
+	b.WriteString(" ORDER BY ")
+	for i, o := range q.orders {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		writeJSONValueNorm(b, ToJSONFieldName(o.Field))
+		if o.Desc {
+			b.WriteString(" DESC NULLS LAST")
+		} else {
+			b.WriteString(" ASC NULLS FIRST")
+		}
+	}
+}
+
 // buildOrderBy orders by each field as the document holds it (jsonb: numbers by
 // value, text by the database's collation), a missing value first when ascending,
 // as SQLite orders NULL.
 func (q *pgQuery) buildOrderBy() string {
-	if q.after != nil {
-		return " ORDER BY id ASC"
+	var b strings.Builder
+	q.writeOrderBy(&b)
+	return b.String()
+}
+
+func (q *pgQuery) writeLimitOffset(b *strings.Builder) {
+	var tmp [20]byte
+	if q.limit > 0 {
+		b.WriteString(" LIMIT ")
+		b.Write(strconv.AppendInt(tmp[:0], int64(q.limit), 10))
 	}
-	if len(q.orders) == 0 {
-		return ""
+	if q.offset > 0 {
+		b.WriteString(" OFFSET ")
+		b.Write(strconv.AppendInt(tmp[:0], int64(q.offset), 10))
 	}
-	parts := make([]string, len(q.orders))
-	for i, o := range q.orders {
-		if o.Desc {
-			parts[i] = jsonValue(o.Field) + " DESC NULLS LAST"
-		} else {
-			parts[i] = jsonValue(o.Field) + " ASC NULLS FIRST"
-		}
-	}
-	return " ORDER BY " + strings.Join(parts, ", ")
 }
 
 func (q *pgQuery) buildLimitOffset() string {
-	var s string
-	if q.limit > 0 {
-		s += fmt.Sprintf(" LIMIT %d", q.limit)
+	if q.limit <= 0 && q.offset <= 0 {
+		return ""
 	}
-	if q.offset > 0 {
-		s += fmt.Sprintf(" OFFSET %d", q.offset)
-	}
-	return s
+	var b strings.Builder
+	q.writeLimitOffset(&b)
+	return b.String()
 }

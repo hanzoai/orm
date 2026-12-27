@@ -1,8 +1,9 @@
 package engine
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // condition represents a WHERE clause fragment.
@@ -39,6 +40,33 @@ type Builder struct {
 	pcount int    // parameter counter for $1, $2 etc.
 }
 
+var builderPool = sync.Pool{
+	New: func() any {
+		return &Builder{args: make([]any, 0, 8)}
+	},
+}
+
+func acquireBuilder(driver string) *Builder {
+	b := builderPool.Get().(*Builder)
+	b.driver = driver
+	b.pcount = 0
+	b.buf.Reset()
+	b.args = b.args[:0]
+	return b
+}
+
+func releaseBuilder(b *Builder) {
+	clear(b.args)
+	b.args = b.args[:0]
+	b.pcount = 0
+	if b.buf.Cap() > 4096 {
+		b.buf = strings.Builder{}
+	} else {
+		b.buf.Reset()
+	}
+	builderPool.Put(b)
+}
+
 // NewBuilder creates a builder for the given driver.
 func NewBuilder(driver string) *Builder {
 	return &Builder{driver: driver}
@@ -58,7 +86,9 @@ func (b *Builder) Append(c byte) {
 func (b *Builder) WriteArg(arg any) {
 	b.pcount++
 	if b.driver == "postgres" {
-		fmt.Fprintf(&b.buf, "$%d", b.pcount)
+		b.buf.WriteByte('$')
+		var tmp [20]byte
+		b.buf.Write(strconv.AppendInt(tmp[:0], int64(b.pcount), 10))
 	} else {
 		b.buf.WriteByte('?')
 	}
@@ -92,9 +122,9 @@ func buildConditions(b *Builder, conds []condition) {
 				b.WriteString(" AND ")
 			}
 		}
-		// Replace ? placeholders with driver-specific ones
+		// Replace ? placeholders with driver-specific ones directly into b.buf
 		if b.driver == "postgres" {
-			b.WriteString(replacePlaceholders(c.query, &b.pcount))
+			writeReplacePlaceholders(&b.buf, c.query, &b.pcount)
 		} else {
 			b.WriteString(c.query)
 		}
@@ -102,20 +132,31 @@ func buildConditions(b *Builder, conds []condition) {
 	}
 }
 
+// writeReplacePlaceholders writes query to dst, replacing ? with $N.
+func writeReplacePlaceholders(dst *strings.Builder, query string, counter *int) {
+	var tmp [20]byte
+	for {
+		idx := strings.IndexByte(query, '?')
+		if idx < 0 {
+			dst.WriteString(query)
+			return
+		}
+		dst.WriteString(query[:idx])
+		*counter++
+		dst.WriteByte('$')
+		dst.Write(strconv.AppendInt(tmp[:0], int64(*counter), 10))
+		query = query[idx+1:]
+	}
+}
+
 // replacePlaceholders converts ? to $N for PostgreSQL.
 func replacePlaceholders(query string, counter *int) string {
+	if strings.IndexByte(query, '?') < 0 {
+		return query
+	}
 	var result strings.Builder
 	result.Grow(len(query) + 8)
-
-	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
-			*counter++
-			fmt.Fprintf(&result, "$%d", *counter)
-		} else {
-			result.WriteByte(query[i])
-		}
-	}
-
+	writeReplacePlaceholders(&result, query, counter)
 	return result.String()
 }
 
@@ -127,14 +168,24 @@ func buildIn(col string, args []any) condition {
 
 	// Flatten: if a single slice argument was passed, expand it
 	expanded := flattenArgs(args)
-
-	placeholders := make([]string, len(expanded))
-	for i := range expanded {
-		placeholders[i] = "?"
+	if len(expanded) == 0 {
+		return condition{query: "1=0"}
 	}
 
+	var b strings.Builder
+	b.Grow(len(col) + 6 + len(expanded)*3)
+	b.WriteString(col)
+	b.WriteString(" IN (")
+	for i := range expanded {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('?')
+	}
+	b.WriteByte(')')
+
 	return condition{
-		query: fmt.Sprintf("%s IN (%s)", col, strings.Join(placeholders, ", ")),
+		query: b.String(),
 		args:  expanded,
 	}
 }
@@ -146,13 +197,24 @@ func buildNotIn(col string, args []any) condition {
 	}
 
 	expanded := flattenArgs(args)
-	placeholders := make([]string, len(expanded))
-	for i := range expanded {
-		placeholders[i] = "?"
+	if len(expanded) == 0 {
+		return condition{query: "1=1"}
 	}
 
+	var b strings.Builder
+	b.Grow(len(col) + 10 + len(expanded)*3)
+	b.WriteString(col)
+	b.WriteString(" NOT IN (")
+	for i := range expanded {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('?')
+	}
+	b.WriteByte(')')
+
 	return condition{
-		query: fmt.Sprintf("%s NOT IN (%s)", col, strings.Join(placeholders, ", ")),
+		query: b.String(),
 		args:  expanded,
 	}
 }
@@ -160,7 +222,7 @@ func buildNotIn(col string, args []any) condition {
 // buildBetween generates a BETWEEN clause.
 func buildBetween(col string, low, high any) condition {
 	return condition{
-		query: fmt.Sprintf("%s BETWEEN ? AND ?", col),
+		query: col + " BETWEEN ? AND ?",
 		args:  []any{low, high},
 	}
 }
@@ -168,19 +230,19 @@ func buildBetween(col string, low, high any) condition {
 // buildLike generates a LIKE clause.
 func buildLike(col string, pattern string) condition {
 	return condition{
-		query: fmt.Sprintf("%s LIKE ?", col),
+		query: col + " LIKE ?",
 		args:  []any{pattern},
 	}
 }
 
 // buildIsNull generates an IS NULL clause.
 func buildIsNull(col string) condition {
-	return condition{query: fmt.Sprintf("%s IS NULL", col)}
+	return condition{query: col + " IS NULL"}
 }
 
 // buildIsNotNull generates an IS NOT NULL clause.
 func buildIsNotNull(col string) condition {
-	return condition{query: fmt.Sprintf("%s IS NOT NULL", col)}
+	return condition{query: col + " IS NOT NULL"}
 }
 
 // Expr creates a raw SQL expression condition.
@@ -221,7 +283,7 @@ func IsNotNull(col string) condition {
 // Eq creates an equality condition: col = value.
 func Eq(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s = ?", col),
+		query: col + " = ?",
 		args:  []any{value},
 	}
 }
@@ -229,7 +291,7 @@ func Eq(col string, value any) condition {
 // Neq creates a not-equal condition: col != value.
 func Neq(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s != ?", col),
+		query: col + " != ?",
 		args:  []any{value},
 	}
 }
@@ -237,7 +299,7 @@ func Neq(col string, value any) condition {
 // Gt creates a greater-than condition: col > value.
 func Gt(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s > ?", col),
+		query: col + " > ?",
 		args:  []any{value},
 	}
 }
@@ -245,7 +307,7 @@ func Gt(col string, value any) condition {
 // Gte creates a greater-than-or-equal condition: col >= value.
 func Gte(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s >= ?", col),
+		query: col + " >= ?",
 		args:  []any{value},
 	}
 }
@@ -253,7 +315,7 @@ func Gte(col string, value any) condition {
 // Lt creates a less-than condition: col < value.
 func Lt(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s < ?", col),
+		query: col + " < ?",
 		args:  []any{value},
 	}
 }
@@ -261,7 +323,7 @@ func Lt(col string, value any) condition {
 // Lte creates a less-than-or-equal condition: col <= value.
 func Lte(col string, value any) condition {
 	return condition{
-		query: fmt.Sprintf("%s <= ?", col),
+		query: col + " <= ?",
 		args:  []any{value},
 	}
 }

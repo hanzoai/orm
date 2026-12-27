@@ -545,26 +545,27 @@ func (db *SQLiteDB) GetMulti(ctx context.Context, keys []Key, dst any) error {
 		return nil
 	}
 
-	placeholders := make([]string, len(keys))
+	var b strings.Builder
+	b.Grow(72 + len(keys)*7)
+	b.WriteString("SELECT id, data FROM _entities WHERE (id, kind) IN (")
 	args := make([]any, len(keys)*2)
 	for i, k := range keys {
-		placeholders[i] = "(?, ?)"
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?, ?)")
 		args[i*2] = k.Encode()
 		args[i*2+1] = k.Kind()
 	}
+	b.WriteString(") AND deleted = 0")
 
-	query := fmt.Sprintf(`
-		SELECT id, data FROM _entities
-		WHERE (id, kind) IN (%s) AND deleted = 0
-	`, strings.Join(placeholders, ","))
-
-	rows, err := db.readDB.QueryContext(ctx, query, args...)
+	rows, err := db.readDB.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
-	results := make(map[string][]byte)
+	results := make(map[string][]byte, len(keys))
 	for rows.Next() {
 		var id string
 		var data []byte
@@ -823,7 +824,7 @@ func (k *sqlKey) Encode() string {
 		return k.stringID
 	}
 	if k.intID != 0 {
-		return fmt.Sprintf("%d", k.intID)
+		return strconv.FormatInt(k.intID, 10)
 	}
 	if k.incomplete {
 		k.stringID = newStringID()
@@ -1097,18 +1098,40 @@ func (q *sqliteQuery) Run(ctx context.Context) Iterator {
 }
 
 func (q *sqliteQuery) buildSQL() (string, []any) {
-	where, args, driven := q.buildWhere()
+	var normBuf [8]string
+	normFields := q.normalizeFilterFields(normBuf[:0])
+	indexed := q.db.indexedPaths(q.kind)
+	drive := drivingFilterNorm(q.filters, normFields, indexed)
 
-	selectClause := "id, data"
+	var b strings.Builder
+	b.Grow(160)
+	b.WriteString("SELECT ")
 	if q.distinct {
-		selectClause = "DISTINCT " + selectClause
+		b.WriteString("DISTINCT ")
 	}
+	b.WriteString("id, data FROM ")
+	q.writeFrom(&b, normFields, drive)
+	b.WriteString(" WHERE ")
+	args := q.writeWhere(&b, normFields, indexed, drive)
+	q.writeOrderBy(&b, drive >= 0)
+	q.writeLimitOffset(&b)
 
-	query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s`, selectClause, q.from(), where)
-	query += q.buildOrderBy(driven)
-	query += q.buildLimitOffset()
+	return b.String(), args
+}
 
-	return query, args
+func (q *sqliteQuery) normalizeFilterFields(buf []string) []string {
+	if len(q.filters) == 0 {
+		return nil
+	}
+	if cap(buf) >= len(q.filters) {
+		buf = buf[:len(q.filters)]
+	} else {
+		buf = make([]string, len(q.filters))
+	}
+	for i, f := range q.filters {
+		buf[i] = ToJSONFieldName(f.Field)
+	}
+	return buf
 }
 
 // buildWhere is the WHERE clause of every statement over q, its arguments, and
@@ -1116,50 +1139,101 @@ func (q *sqliteQuery) buildSQL() (string, []any) {
 // kind as a literal so the kind's partial indexes apply; an indexed filter that does
 // not drive is written +expr, which still filters but cannot be chosen as the index.
 func (q *sqliteQuery) buildWhere() (string, []any, bool) {
-	conditions := []string{kindClause(q.kind)}
+	var normBuf [8]string
+	normFields := q.normalizeFilterFields(normBuf[:0])
+	indexed := q.db.indexedPaths(q.kind)
+	drive := drivingFilterNorm(q.filters, normFields, indexed)
+
+	var b strings.Builder
+	b.Grow(96)
+	args := q.writeWhere(&b, normFields, indexed, drive)
+	return b.String(), args, drive >= 0
+}
+
+func (q *sqliteQuery) writeWhere(b *strings.Builder, normFields []string, indexed map[string]bool, drive int) []any {
+	writeKindClause(b, q.kind)
+
+	argCap := len(q.filters)
+	if q.ancestor != nil {
+		argCap++
+	}
+	if q.after != nil && *q.after != "" {
+		argCap++
+	}
+	if q.startCursor != nil {
+		argCap++
+	}
+	if q.endCursor != nil {
+		argCap++
+	}
 	var args []any
+	if argCap > 0 {
+		args = make([]any, 0, argCap)
+	}
 
 	if q.ancestor != nil {
-		conditions = append(conditions, "parent_id = ?")
+		b.WriteString(" AND parent_id = ?")
 		args = append(args, q.ancestor.Encode())
 	}
 
-	indexed := q.db.indexedPaths(q.kind)
-	drive := drivingFilter(q.filters, indexed)
 	for i, f := range q.filters {
-		fieldName := ToJSONFieldName(f.Field)
-		jsonPath := jsonExpr(fieldName)
-
+		b.WriteString(" AND ")
+		fieldName := normFields[i]
 		if zeroEquality(f) {
-			conditions = append(conditions, fmt.Sprintf("COALESCE(%s, 0) = ?", jsonPath))
+			b.WriteString("COALESCE(")
+			writeJSONExpr(b, fieldName)
+			b.WriteString(", 0) = ?")
 			args = append(args, 0)
 			continue
 		}
-		if indexed[fieldName] && i != drive {
-			jsonPath = "+" + jsonPath
-		}
+		demote := indexed[fieldName] && i != drive
 		if f.Value == nil {
-			conditions = append(conditions, absence(jsonPath, f.Op))
+			writeAbsence(b, fieldName, f.Op, demote)
 			continue
 		}
-		conditions = append(conditions, fmt.Sprintf("%s %s ?", jsonPath, f.Op))
+		if demote {
+			b.WriteByte('+')
+		}
+		writeJSONExpr(b, fieldName)
+		b.WriteByte(' ')
+		b.WriteString(f.Op)
+		b.WriteString(" ?")
 		args = append(args, f.Value)
 	}
 
 	if q.after != nil && *q.after != "" {
-		conditions = append(conditions, "id > ?")
+		b.WriteString(" AND id > ?")
 		args = append(args, *q.after)
 	}
 	if q.startCursor != nil {
-		conditions = append(conditions, "id >= ?")
+		b.WriteString(" AND id >= ?")
 		args = append(args, q.startCursor.ID)
 	}
 	if q.endCursor != nil {
-		conditions = append(conditions, "id < ?")
+		b.WriteString(" AND id < ?")
 		args = append(args, q.endCursor.ID)
 	}
 
-	return strings.Join(conditions, " AND "), args, drive >= 0
+	return args
+}
+
+func writeAbsence(b *strings.Builder, fieldName, op string, demote bool) {
+	switch op {
+	case "=", "==":
+		if demote {
+			b.WriteByte('+')
+		}
+		writeJSONExpr(b, fieldName)
+		b.WriteString(" IS NULL")
+	case "!=", "<>":
+		if demote {
+			b.WriteByte('+')
+		}
+		writeJSONExpr(b, fieldName)
+		b.WriteString(" IS NOT NULL")
+	default:
+		b.WriteString("1 = 0")
+	}
 }
 
 // absence is the condition a filter with a nil value states: "=" holds where the
@@ -1175,6 +1249,22 @@ func absence(path, op string) string {
 	default:
 		return "1 = 0"
 	}
+}
+
+func (q *sqliteQuery) writeFrom(b *strings.Builder, normFields []string, drive int) {
+	if q.after == nil && drive >= 0 {
+		if f := q.filters[drive]; f.Value == nil && f.Op == "=" {
+			b.WriteString("_entities INDEXED BY ")
+			b.WriteByte('"')
+			b.WriteString(indexPrefix)
+			b.WriteString(q.kind)
+			b.WriteByte('_')
+			b.WriteString(normFields[drive])
+			b.WriteByte('"')
+			return
+		}
+	}
+	b.WriteString("_entities")
 }
 
 // from is the table a statement over q reads, naming the index when a nil
@@ -1195,42 +1285,60 @@ func (q *sqliteQuery) from() string {
 	return "_entities"
 }
 
+func (q *sqliteQuery) writeOrderBy(b *strings.Builder, driven bool) {
+	if q.after != nil {
+		b.WriteString(" ORDER BY id ASC")
+		return
+	}
+	if len(q.orders) == 0 {
+		return
+	}
+	b.WriteString(" ORDER BY ")
+	for i, o := range q.orders {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if driven {
+			b.WriteByte('+')
+		}
+		writeJSONExpr(b, ToJSONFieldName(o.Field))
+		if o.Desc {
+			b.WriteString(" DESC")
+		} else {
+			b.WriteString(" ASC")
+		}
+	}
+}
+
 // buildOrderBy orders by each field. When a filter drives an index the order terms
 // are written +expr, so the planner sorts what that index found instead of walking
 // another index in order and filtering as it goes; with no driving filter an index
 // on the first order field may serve the order itself.
 func (q *sqliteQuery) buildOrderBy(driven bool) string {
-	if q.after != nil {
-		return " ORDER BY id ASC"
-	}
-	if len(q.orders) == 0 {
-		return ""
-	}
+	var b strings.Builder
+	q.writeOrderBy(&b, driven)
+	return b.String()
+}
 
-	var parts []string
-	for _, o := range q.orders {
-		jsonPath := jsonExpr(ToJSONFieldName(o.Field))
-		if driven {
-			jsonPath = "+" + jsonPath
-		}
-		if o.Desc {
-			parts = append(parts, jsonPath+" DESC")
-		} else {
-			parts = append(parts, jsonPath+" ASC")
-		}
+func (q *sqliteQuery) writeLimitOffset(b *strings.Builder) {
+	var tmp [20]byte
+	if q.limit > 0 {
+		b.WriteString(" LIMIT ")
+		b.Write(strconv.AppendInt(tmp[:0], int64(q.limit), 10))
 	}
-	return " ORDER BY " + strings.Join(parts, ", ")
+	if q.offset > 0 {
+		b.WriteString(" OFFSET ")
+		b.Write(strconv.AppendInt(tmp[:0], int64(q.offset), 10))
+	}
 }
 
 func (q *sqliteQuery) buildLimitOffset() string {
-	var result string
-	if q.limit > 0 {
-		result += fmt.Sprintf(" LIMIT %d", q.limit)
+	if q.limit <= 0 && q.offset <= 0 {
+		return ""
 	}
-	if q.offset > 0 {
-		result += fmt.Sprintf(" OFFSET %d", q.offset)
-	}
-	return result
+	var b strings.Builder
+	q.writeLimitOffset(&b)
+	return b.String()
 }
 
 func (q *sqliteQuery) clone() *sqliteQuery {

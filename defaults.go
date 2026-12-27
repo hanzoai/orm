@@ -10,32 +10,24 @@ import (
 // 1. orm:"default:value" struct tags (parsed at registration)
 // 2. Defaulter interface (custom Defaults() method)
 func ApplyDefaults[T any](entity *T) {
-	var zero T
-	typ := reflect.TypeOf(zero)
-	if typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-
-	meta, ok := LookupType(typ)
+	meta, ok := LookupType(reflect.TypeFor[T]())
 	if !ok {
 		return
 	}
+	applyDefaultsWithMeta(entity, meta)
+}
 
-	val := reflect.ValueOf(entity).Elem()
-
-	// Apply tag-based defaults
-	for fieldName, defaultVal := range meta.Defaults {
-		f := val.FieldByName(fieldName)
-		if !f.IsValid() || !f.CanSet() {
-			continue
+func applyDefaultsWithMeta[T any](entity *T, meta *Meta) {
+	if len(meta.parsedDefaults) > 0 {
+		val := reflect.ValueOf(entity).Elem()
+		for i := range meta.parsedDefaults {
+			d := &meta.parsedDefaults[i]
+			f := val.Field(d.fieldIndex)
+			if !f.CanSet() || !f.IsZero() {
+				continue
+			}
+			applyParsedDefault(f, d)
 		}
-
-		// Only set if the field is zero-valued
-		if !f.IsZero() {
-			continue
-		}
-
-		setFieldFromString(f, defaultVal)
 	}
 
 	// Apply custom defaults function from registration
@@ -46,6 +38,25 @@ func ApplyDefaults[T any](entity *T) {
 	// Apply Defaulter interface
 	if d, ok := any(entity).(Defaulter); ok {
 		d.Defaults()
+	}
+}
+
+func applyParsedDefault(f reflect.Value, d *parsedDefault) {
+	switch d.kind {
+	case reflect.String:
+		f.SetString(d.strVal)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if d.isDuration {
+			f.SetInt(int64(d.durVal))
+		} else {
+			f.SetInt(d.intVal)
+		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		f.SetUint(d.uintVal)
+	case reflect.Float32, reflect.Float64:
+		f.SetFloat(d.floatVal)
+	case reflect.Bool:
+		f.SetBool(d.boolVal)
 	}
 }
 

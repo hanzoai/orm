@@ -21,13 +21,14 @@ func readEntities(rows *sql.Rows, kind, namespace string, dst any) ([]Key, error
 	}
 
 	sliceVal := dstVal.Elem()
-	elemType := sliceVal.Type().Elem()
+	sliceType := sliceVal.Type()
+	elemType := sliceType.Elem()
 	isPointer := elemType.Kind() == reflect.Pointer
 	if isPointer {
 		elemType = elemType.Elem()
 	}
 
-	var keys []Key
+	keys := make([]Key, 0, 16)
 	for rows.Next() {
 		var id string
 		var data []byte
@@ -35,20 +36,35 @@ func readEntities(rows *sql.Rows, kind, namespace string, dst any) ([]Key, error
 			return nil, err
 		}
 
-		elem := reflect.New(elemType)
-		if err := json.Unmarshal(data, elem.Interface()); err != nil {
-			return nil, err
+		n := sliceVal.Len()
+		if n == sliceVal.Cap() {
+			newCap := max(16, n*2)
+			grown := reflect.MakeSlice(sliceType, n, newCap)
+			if n > 0 {
+				reflect.Copy(grown, sliceVal)
+			}
+			sliceVal = grown
 		}
+		sliceVal = sliceVal.Slice(0, n+1)
 
 		if isPointer {
-			sliceVal = reflect.Append(sliceVal, elem)
+			elem := reflect.New(elemType)
+			if err := json.Unmarshal(data, elem.Interface()); err != nil {
+				return nil, err
+			}
+			sliceVal.Index(n).Set(elem)
 		} else {
-			sliceVal = reflect.Append(sliceVal, elem.Elem())
+			if err := json.Unmarshal(data, sliceVal.Index(n).Addr().Interface()); err != nil {
+				return nil, err
+			}
 		}
 
 		keys = append(keys, &sqlKey{kind: kind, stringID: id, namespace: namespace})
 	}
 
+	if len(keys) == 0 {
+		keys = nil
+	}
 	dstVal.Elem().Set(sliceVal)
 	return keys, rows.Err()
 }
@@ -63,26 +79,43 @@ func placeEntities(keys []Key, found map[string][]byte, dst any) error {
 	}
 
 	sliceVal := dstVal.Elem()
-	elemType := sliceVal.Type().Elem()
+	sliceType := sliceVal.Type()
+	elemType := sliceType.Elem()
 	isPointer := elemType.Kind() == reflect.Pointer
 	if isPointer {
 		elemType = elemType.Elem()
 	}
 
-	for _, k := range keys {
+	base := sliceVal.Len()
+	total := base + len(keys)
+	if sliceVal.Cap() < total {
+		grown := reflect.MakeSlice(sliceType, total, total)
+		if base > 0 {
+			reflect.Copy(grown, sliceVal)
+		}
+		sliceVal = grown
+	} else {
+		sliceVal = sliceVal.Slice(0, total)
+	}
+
+	for i, k := range keys {
 		data, ok := found[k.Encode()]
 		if !ok {
-			sliceVal = reflect.Append(sliceVal, reflect.Zero(sliceVal.Type().Elem()))
+			sliceVal.Index(base + i).SetZero()
 			continue
 		}
-		elem := reflect.New(elemType)
-		if err := json.Unmarshal(data, elem.Interface()); err != nil {
-			return err
-		}
 		if isPointer {
-			sliceVal = reflect.Append(sliceVal, elem)
+			elem := reflect.New(elemType)
+			if err := json.Unmarshal(data, elem.Interface()); err != nil {
+				return err
+			}
+			sliceVal.Index(base + i).Set(elem)
 		} else {
-			sliceVal = reflect.Append(sliceVal, elem.Elem())
+			slot := sliceVal.Index(base + i)
+			slot.SetZero()
+			if err := json.Unmarshal(data, slot.Addr().Interface()); err != nil {
+				return err
+			}
 		}
 	}
 

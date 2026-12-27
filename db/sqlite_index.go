@@ -89,7 +89,13 @@ func indexDDL(kind, path string) string {
 
 // jsonExpr is the expression a JSON path is read and indexed through.
 func jsonExpr(path string) string {
-	return fmt.Sprintf("json_extract(data, '$.%s')", path)
+	return "json_extract(data, '$." + path + "')"
+}
+
+func writeJSONExpr(b *strings.Builder, path string) {
+	b.WriteString("json_extract(data, '$.")
+	b.WriteString(path)
+	b.WriteString("')")
 }
 
 // kindClause is the leading condition of every statement over one kind, and the
@@ -98,17 +104,68 @@ func kindClause(kind string) string {
 	return "kind = " + kindLiteral(kind) + " AND deleted = 0"
 }
 
+func writeKindClause(b *strings.Builder, kind string) {
+	b.WriteString("kind = ")
+	writeKindLiteral(b, kind)
+	b.WriteString(" AND deleted = 0")
+}
+
 // kindLiteral writes kind as a SQL string literal: quotes doubled, NUL dropped (a
 // NUL would end the statement text early). Kinds are model names a program
 // registers, but they are escaped rather than trusted.
 func kindLiteral(kind string) string {
+	if strings.IndexByte(kind, '\x00') < 0 && strings.IndexByte(kind, '\'') < 0 {
+		return "'" + kind + "'"
+	}
 	kind = strings.ReplaceAll(kind, "\x00", "")
 	return "'" + strings.ReplaceAll(kind, "'", "''") + "'"
 }
 
+func writeKindLiteral(b *strings.Builder, kind string) {
+	b.WriteByte('\'')
+	if strings.IndexByte(kind, '\x00') < 0 && strings.IndexByte(kind, '\'') < 0 {
+		b.WriteString(kind)
+	} else {
+		for i := 0; i < len(kind); i++ {
+			c := kind[i]
+			if c == '\x00' {
+				continue
+			}
+			if c == '\'' {
+				b.WriteString("''")
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('\'')
+}
+
 // quoteIdent writes name as a SQL identifier.
 func quoteIdent(name string) string {
+	if strings.IndexByte(name, '"') < 0 {
+		return `"` + name + `"`
+	}
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func writeQuoteIdent(b *strings.Builder, name string) {
+	b.WriteByte('"')
+	if strings.IndexByte(name, '"') < 0 {
+		b.WriteString(name)
+	} else {
+		for {
+			idx := strings.IndexByte(name, '"')
+			if idx < 0 {
+				b.WriteString(name)
+				break
+			}
+			b.WriteString(name[:idx])
+			b.WriteString(`""`)
+			name = name[idx+1:]
+		}
+	}
+	b.WriteByte('"')
 }
 
 // drivingFilter is the index of the filter that drives a query over an indexed
@@ -119,6 +176,27 @@ func drivingFilter(filters []QueryFilter, indexed map[string]bool) int {
 	pick := -1
 	for i, f := range filters {
 		if !indexed[ToJSONFieldName(f.Field)] || zeroEquality(f) {
+			continue
+		}
+		switch f.Op {
+		case "=":
+			pick = i
+		case ">", ">=", "<", "<=":
+			if pick < 0 || filters[pick].Op != "=" {
+				pick = i
+			}
+		}
+	}
+	return pick
+}
+
+func drivingFilterNorm(filters []QueryFilter, normFields []string, indexed map[string]bool) int {
+	if len(indexed) == 0 {
+		return -1
+	}
+	pick := -1
+	for i, f := range filters {
+		if !indexed[normFields[i]] || zeroEquality(f) {
 			continue
 		}
 		switch f.Op {

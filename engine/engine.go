@@ -19,8 +19,9 @@ type Engine struct {
 	driver string // "postgres", "sqlite3", "mysql"
 	dsn    string
 
-	mu     sync.RWMutex
-	tables map[string]*TableMeta
+	mu           sync.RWMutex
+	tables       map[string]*TableMeta
+	tablesByType map[reflect.Type]*TableMeta
 
 	mapper      names.Mapper
 	tableMapper names.Mapper
@@ -46,23 +47,25 @@ func NewEngine(driver, dsn string) (*Engine, error) {
 	}
 
 	return &Engine{
-		db:          db,
-		driver:      normalizeDialect(driver),
-		dsn:         dsn,
-		tables:      make(map[string]*TableMeta),
-		mapper:      names.SnakeMapper{},
-		tableMapper: names.SnakeMapper{},
+		db:           db,
+		driver:       normalizeDialect(driver),
+		dsn:          dsn,
+		tables:       make(map[string]*TableMeta),
+		tablesByType: make(map[reflect.Type]*TableMeta),
+		mapper:       names.SnakeMapper{},
+		tableMapper:  names.SnakeMapper{},
 	}, nil
 }
 
 // NewEngineWithDB creates an Engine from an existing *sql.DB.
 func NewEngineWithDB(driver string, db *sql.DB) *Engine {
 	return &Engine{
-		db:          db,
-		driver:      normalizeDialect(driver),
-		tables:      make(map[string]*TableMeta),
-		mapper:      names.SnakeMapper{},
-		tableMapper: names.SnakeMapper{},
+		db:           db,
+		driver:       normalizeDialect(driver),
+		tables:       make(map[string]*TableMeta),
+		tablesByType: make(map[reflect.Type]*TableMeta),
+		mapper:       names.SnakeMapper{},
+		tableMapper:  names.SnakeMapper{},
 	}
 }
 
@@ -100,18 +103,27 @@ func (e *Engine) Close() error {
 
 // SetMapper sets both column and table mapper.
 func (e *Engine) SetMapper(mapper names.Mapper) {
+	e.mu.Lock()
 	e.mapper = mapper
 	e.tableMapper = mapper
+	clear(e.tablesByType)
+	e.mu.Unlock()
 }
 
 // SetColumnMapper sets the column name mapper.
 func (e *Engine) SetColumnMapper(mapper names.Mapper) {
+	e.mu.Lock()
 	e.mapper = mapper
+	clear(e.tablesByType)
+	e.mu.Unlock()
 }
 
 // SetTableMapper sets the table name mapper.
 func (e *Engine) SetTableMapper(mapper names.Mapper) {
+	e.mu.Lock()
 	e.tableMapper = mapper
+	clear(e.tablesByType)
+	e.mu.Unlock()
 }
 
 // ShowSQL enables SQL logging.
@@ -130,10 +142,14 @@ func (e *Engine) Sync2(beans ...any) error {
 
 		table := parseTableMeta(typ, e.mapper)
 		// Apply table mapper for the table name
-		table.Name = e.tableMapper.Obj2Table(typ.Name())
+		table.setName(e.tableMapper.Obj2Table(typ.Name()))
 
 		e.mu.Lock()
 		e.tables[table.Name] = table
+		if e.tablesByType == nil {
+			e.tablesByType = make(map[reflect.Type]*TableMeta)
+		}
+		e.tablesByType[typ] = table
 		e.mu.Unlock()
 
 		if err := e.syncTable(table); err != nil {
@@ -274,28 +290,50 @@ func (e *Engine) Table(name string) *TableMeta {
 }
 
 // tableMeta resolves the table metadata for a bean.
-// It first checks the cache, then parses from the type.
+// It first checks the type cache, then the name cache, then parses from the type.
 func (e *Engine) tableMeta(bean any) *TableMeta {
-	typ := reflect.TypeOf(bean)
+	return e.tableMetaByType(reflect.TypeOf(bean))
+}
+
+func (e *Engine) tableMetaByType(typ reflect.Type) *TableMeta {
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
 
-	name := e.tableMapper.Obj2Table(typ.Name())
+	e.mu.RLock()
+	if t, ok := e.tablesByType[typ]; ok {
+		e.mu.RUnlock()
+		return t
+	}
+	tableMapper := e.tableMapper
+	colMapper := e.mapper
+	e.mu.RUnlock()
+
+	name := tableMapper.Obj2Table(typ.Name())
 
 	e.mu.RLock()
 	if t, ok := e.tables[name]; ok {
 		e.mu.RUnlock()
+		e.mu.Lock()
+		if e.tablesByType == nil {
+			e.tablesByType = make(map[reflect.Type]*TableMeta)
+		}
+		e.tablesByType[typ] = t
+		e.mu.Unlock()
 		return t
 	}
 	e.mu.RUnlock()
 
 	// Parse and cache
-	table := parseTableMeta(typ, e.mapper)
-	table.Name = name
+	table := parseTableMeta(typ, colMapper)
+	table.setName(name)
 
 	e.mu.Lock()
 	e.tables[name] = table
+	if e.tablesByType == nil {
+		e.tablesByType = make(map[reflect.Type]*TableMeta)
+	}
+	e.tablesByType[typ] = table
 	e.mu.Unlock()
 
 	return table

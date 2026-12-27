@@ -75,6 +75,48 @@ func (m GonicMapper) Table2Obj(name string) string {
 
 // camelToSnake converts CamelCase to snake_case.
 func camelToSnake(s string) string {
+	if s == "" {
+		return ""
+	}
+
+	// Fast ASCII check: if no uppercase and all ASCII, return as-is with 0 allocs.
+	hasUpper := false
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			ascii = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if ascii {
+		if !hasUpper {
+			return s
+		}
+		var result strings.Builder
+		result.Grow(len(s) + 4)
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				if i > 0 {
+					prev := s[i-1]
+					if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') {
+						result.WriteByte('_')
+					} else if prev >= 'A' && prev <= 'Z' && i+1 < len(s) && s[i+1] >= 'a' && s[i+1] <= 'z' {
+						result.WriteByte('_')
+					}
+				}
+				result.WriteByte(c + ('a' - 'A'))
+			} else {
+				result.WriteByte(c)
+			}
+		}
+		return result.String()
+	}
+
 	var result strings.Builder
 	result.Grow(len(s) + 4)
 
@@ -100,12 +142,75 @@ func camelToSnake(s string) string {
 // gonicCamelToSnake converts CamelCase to snake_case, treating known
 // acronyms as single tokens.
 func gonicCamelToSnake(s string, acronyms map[string]bool) string {
+	if s == "" {
+		return ""
+	}
+
+	// Fast ASCII path (handles all Go struct/field identifiers without []rune allocations).
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		var result strings.Builder
+		result.Grow(len(s) + 4)
+		n := len(s)
+		for i := 0; i < n; i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				if len(acronyms) > 0 {
+					// Scan contiguous uppercase run (up to end of run) and match longest acronym.
+					runEnd := i + 1
+					for runEnd < n && s[runEnd] >= 'A' && s[runEnd] <= 'Z' {
+						runEnd++
+					}
+					matched := 0
+					for end := runEnd; end > i; end-- {
+						// Acronym cannot be immediately followed by a lowercase letter
+						// unless it ends strictly before the last uppercase char in the run.
+						if end < n && s[end] >= 'a' && s[end] <= 'z' {
+							continue
+						}
+						if acronyms[s[i:end]] {
+							matched = end - i
+							break
+						}
+					}
+					if matched > 0 {
+						if i > 0 {
+							result.WriteByte('_')
+						}
+						for k := i; k < i+matched; k++ {
+							result.WriteByte(s[k] + ('a' - 'A'))
+						}
+						i += matched - 1
+						continue
+					}
+				}
+				if i > 0 {
+					prev := s[i-1]
+					if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') {
+						result.WriteByte('_')
+					} else if prev >= 'A' && prev <= 'Z' && i+1 < n && s[i+1] >= 'a' && s[i+1] <= 'z' {
+						result.WriteByte('_')
+					}
+				}
+				result.WriteByte(c + ('a' - 'A'))
+			} else {
+				result.WriteByte(c)
+			}
+		}
+		return result.String()
+	}
+
 	var result strings.Builder
 	result.Grow(len(s) + 4)
 
 	runes := []rune(s)
 	for i := 0; i < len(runes); i++ {
-		// Check for known acronym at this position
 		if unicode.IsUpper(runes[i]) {
 			found := false
 			for acr := range acronyms {
@@ -119,8 +224,6 @@ func gonicCamelToSnake(s string, acronyms map[string]bool) string {
 						}
 					}
 					if match {
-						// Check that the acronym isn't followed by a lowercase letter
-						// (which would mean it's not a standalone acronym)
 						atEnd := i+len(acrRunes) >= len(runes)
 						nextIsUpper := !atEnd && unicode.IsUpper(runes[i+len(acrRunes)])
 						nextIsNonAlpha := !atEnd && !unicode.IsLetter(runes[i+len(acrRunes)])
@@ -161,17 +264,42 @@ func gonicCamelToSnake(s string, acronyms map[string]bool) string {
 
 // snakeToCamel converts snake_case to CamelCase.
 func snakeToCamel(s string) string {
-	parts := strings.Split(s, "_")
+	if s == "" {
+		return ""
+	}
 	var result strings.Builder
 	result.Grow(len(s))
 
-	for _, p := range parts {
-		if p == "" {
+	capNext := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			capNext = true
 			continue
 		}
-		runes := []rune(p)
-		runes[0] = unicode.ToUpper(runes[0])
-		result.WriteString(string(runes))
+		if c < 0x80 {
+			if capNext && c >= 'a' && c <= 'z' {
+				result.WriteByte(c - ('a' - 'A'))
+			} else {
+				result.WriteByte(c)
+			}
+			capNext = false
+			continue
+		}
+		// Non-ASCII fallback from this offset
+		for _, r := range s[i:] {
+			if r == '_' {
+				capNext = true
+				continue
+			}
+			if capNext {
+				result.WriteRune(unicode.ToUpper(r))
+				capNext = false
+			} else {
+				result.WriteRune(r)
+			}
+		}
+		break
 	}
 
 	return result.String()

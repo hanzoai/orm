@@ -16,22 +16,31 @@ func SerializeFields(entity any) error {
 	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
-	typ := val.Type()
-
-	meta, ok := LookupType(typ)
-	if !ok {
-		return nil // not registered, skip
+	meta, ok := LookupType(val.Type())
+	if !ok || len(meta.serializedFields) == 0 {
+		return nil
 	}
+	return serializeFieldsVal(val, meta)
+}
 
-	for jsonField, storageField := range meta.Serialized {
-		jf := val.FieldByName(jsonField)
-		sf := val.FieldByName(storageField)
+func serializeFieldsWithMeta(entity any, meta *Meta) error {
+	val := reflect.ValueOf(entity)
+	if val.Kind() == reflect.Pointer {
+		val = val.Elem()
+	}
+	return serializeFieldsVal(val, meta)
+}
 
-		if !jf.IsValid() || !sf.IsValid() || !sf.CanSet() {
+func serializeFieldsVal(val reflect.Value, meta *Meta) error {
+	for i := range meta.serializedFields {
+		pair := &meta.serializedFields[i]
+		jf := val.Field(pair.JSONFieldIndex)
+		sf := val.Field(pair.StorageFieldIdx)
+
+		if !sf.CanSet() {
 			continue
 		}
 
-		// Marshal the JSON field to a string
 		data, err := json.Marshal(jf.Interface())
 		if err != nil {
 			return err
@@ -39,7 +48,6 @@ func SerializeFields(entity any) error {
 
 		sf.SetString(string(data))
 	}
-
 	return nil
 }
 
@@ -54,18 +62,28 @@ func DeserializeFields(entity any) error {
 	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
-	typ := val.Type()
-
-	meta, ok := LookupType(typ)
-	if !ok {
+	meta, ok := LookupType(val.Type())
+	if !ok || len(meta.serializedFields) == 0 {
 		return nil
 	}
+	return deserializeFieldsVal(val, meta)
+}
 
-	for jsonField, storageField := range meta.Serialized {
-		jf := val.FieldByName(jsonField)
-		sf := val.FieldByName(storageField)
+func deserializeFieldsWithMeta(entity any, meta *Meta) error {
+	val := reflect.ValueOf(entity)
+	if val.Kind() == reflect.Pointer {
+		val = val.Elem()
+	}
+	return deserializeFieldsVal(val, meta)
+}
 
-		if !jf.IsValid() || !sf.IsValid() || !jf.CanSet() {
+func deserializeFieldsVal(val reflect.Value, meta *Meta) error {
+	for i := range meta.serializedFields {
+		pair := &meta.serializedFields[i]
+		jf := val.Field(pair.JSONFieldIndex)
+		sf := val.Field(pair.StorageFieldIdx)
+
+		if !jf.CanSet() {
 			continue
 		}
 
@@ -74,7 +92,14 @@ func DeserializeFields(entity any) error {
 			continue
 		}
 
-		// Create a new value of the JSON field's type to unmarshal into
+		if jf.CanAddr() {
+			jf.SetZero()
+			if err := json.Unmarshal([]byte(raw), jf.Addr().Interface()); err != nil {
+				return err
+			}
+			continue
+		}
+
 		target := reflect.New(jf.Type())
 		if err := json.Unmarshal([]byte(raw), target.Interface()); err != nil {
 			return err

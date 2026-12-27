@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -235,16 +236,17 @@ func (s *Session) Get(bean any) (bool, error) {
 		return false, fmt.Errorf("engine: cannot resolve table for %T", bean)
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
+	defer releaseBuilder(b)
 
 	if s.rawSQL != "" {
 		b.WriteString(s.rawSQL)
 		b.args = append(b.args, s.rawArgs...)
 	} else {
 		b.WriteString("SELECT ")
-		b.WriteString(s.buildSelectCols(table))
+		s.writeSelectCols(b, table)
 		b.WriteString(" FROM ")
-		b.WriteString(quoteIdent(table.Name, s.engine.driver))
+		b.WriteString(table.quoted(s.engine.driver))
 
 		if s.alias != "" {
 			b.WriteString(" AS ")
@@ -283,9 +285,7 @@ func (s *Session) Find(beans any, conds ...any) error {
 		elemType = elemType.Elem()
 	}
 
-	// Create a zero bean for table resolution
-	zeroBeanPtr := reflect.New(elemType)
-	table := s.resolveTable(zeroBeanPtr.Interface())
+	table := s.resolveTableByType(elemType)
 	if table == nil {
 		return fmt.Errorf("engine: cannot resolve table for %T", beans)
 	}
@@ -295,16 +295,16 @@ func (s *Session) Find(beans any, conds ...any) error {
 		s.addBeanConditions(c, table)
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
 
 	if s.rawSQL != "" {
 		b.WriteString(s.rawSQL)
 		b.args = append(b.args, s.rawArgs...)
 	} else {
 		b.WriteString("SELECT ")
-		b.WriteString(s.buildSelectCols(table))
+		s.writeSelectCols(b, table)
 		b.WriteString(" FROM ")
-		b.WriteString(quoteIdent(table.Name, s.engine.driver))
+		b.WriteString(table.quoted(s.engine.driver))
 
 		if s.alias != "" {
 			b.WriteString(" AS ")
@@ -321,7 +321,12 @@ func (s *Session) Find(beans any, conds ...any) error {
 
 		if len(s.groupBy) > 0 {
 			b.WriteString(" GROUP BY ")
-			b.WriteString(strings.Join(s.groupBy, ", "))
+			for i, g := range s.groupBy {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(g)
+			}
 			if s.having != "" {
 				b.WriteString(" HAVING ")
 				b.WriteString(s.having)
@@ -333,6 +338,7 @@ func (s *Session) Find(beans any, conds ...any) error {
 	}
 
 	rows, err := s.query(b.String(), b.Args()...)
+	releaseBuilder(b)
 	if err != nil {
 		return err
 	}
@@ -343,17 +349,63 @@ func (s *Session) Find(beans any, conds ...any) error {
 		return err
 	}
 
+	// Resolve column -> ColumnMeta mapping and scan buffers once outside the row loop.
+	colMetas := make([]*ColumnMeta, len(columns))
+	for i, colName := range columns {
+		colMetas[i] = table.colByName[colName]
+	}
+	rawVals := make([]any, len(columns))
+	scanDest := make([]any, len(columns))
+	for i := range rawVals {
+		scanDest[i] = &rawVals[i]
+	}
+
 	slice := sliceVal.Elem()
+	sliceType := slice.Type()
 	for rows.Next() {
-		elem := reflect.New(elemType)
-		if err := s.scanRows(rows, columns, elem.Interface(), table); err != nil {
+		clear(rawVals)
+		if err := rows.Scan(scanDest...); err != nil {
 			return err
 		}
 
+		n := slice.Len()
+		if n == slice.Cap() {
+			newCap := max(16, n*2)
+			if s.limit > 0 && s.limit > newCap && n == 0 {
+				newCap = min(s.limit, 1024)
+			}
+			grown := reflect.MakeSlice(sliceType, n, newCap)
+			if n > 0 {
+				reflect.Copy(grown, slice)
+			}
+			slice = grown
+		}
+		slice = slice.Slice(0, n+1)
+
+		var beanVal reflect.Value
 		if isPtr {
-			slice = reflect.Append(slice, elem)
+			elem := reflect.New(elemType)
+			slice.Index(n).Set(elem)
+			beanVal = elem.Elem()
 		} else {
-			slice = reflect.Append(slice, elem.Elem())
+			beanVal = slice.Index(n)
+		}
+
+		for i, col := range colMetas {
+			if col == nil {
+				continue
+			}
+			raw := rawVals[i]
+			if raw == nil {
+				continue
+			}
+			fv := col.fieldValue(beanVal, true)
+			if !fv.IsValid() || !fv.CanSet() {
+				continue
+			}
+			if err := scanValue(raw, fv); err != nil {
+				return fmt.Errorf("scan column %s: %w", columns[i], err)
+			}
 		}
 	}
 
@@ -376,16 +428,16 @@ func (s *Session) Insert(beans ...any) (int64, error) {
 			continue
 		}
 
-		b := NewBuilder(s.engine.driver)
+		b := acquireBuilder(s.engine.driver)
 		b.WriteString("INSERT INTO ")
-		b.WriteString(quoteIdent(table.Name, s.engine.driver))
+		b.WriteString(table.quoted(s.engine.driver))
 		b.WriteString(" (")
 
 		for i, col := range cols {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString(quoteIdent(col, s.engine.driver))
+			b.WriteString(col.quoted(s.engine.driver))
 		}
 
 		b.WriteString(") VALUES (")
@@ -398,6 +450,7 @@ func (s *Session) Insert(beans ...any) (int64, error) {
 		b.WriteString(")")
 
 		result, err := s.exec(b.String(), b.Args()...)
+		releaseBuilder(b)
 		if err != nil {
 			return totalAffected, err
 		}
@@ -431,16 +484,18 @@ func (s *Session) Update(bean any, conds ...any) (int64, error) {
 		return 0, nil
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
+	defer releaseBuilder(b)
+
 	b.WriteString("UPDATE ")
-	b.WriteString(quoteIdent(table.Name, s.engine.driver))
+	b.WriteString(table.quoted(s.engine.driver))
 	b.WriteString(" SET ")
 
 	for i, col := range cols {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(quoteIdent(col, s.engine.driver))
+		b.WriteString(col.quoted(s.engine.driver))
 		b.WriteString(" = ")
 		b.WriteArg(vals[i])
 	}
@@ -466,9 +521,11 @@ func (s *Session) Delete(bean any) (int64, error) {
 		return 0, fmt.Errorf("engine: cannot resolve table for %T", bean)
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
+	defer releaseBuilder(b)
+
 	b.WriteString("DELETE FROM ")
-	b.WriteString(quoteIdent(table.Name, s.engine.driver))
+	b.WriteString(table.quoted(s.engine.driver))
 
 	where := s.buildWhere(table, bean)
 	if len(where) > 0 {
@@ -500,9 +557,11 @@ func (s *Session) Count(bean ...any) (int64, error) {
 		return 0, errors.New("engine: no table specified for Count")
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
+	defer releaseBuilder(b)
+
 	b.WriteString("SELECT COUNT(*) FROM ")
-	b.WriteString(quoteIdent(table.Name, s.engine.driver))
+	b.WriteString(table.quoted(s.engine.driver))
 
 	var where []condition
 	if len(bean) > 0 && bean[0] != nil {
@@ -567,19 +626,20 @@ func (s *Session) QueryBytes(sqlOrArgs ...any) ([]map[string][]byte, error) {
 		return nil, err
 	}
 
+	values := make([]any, len(columns))
+	scanDest := make([]any, len(columns))
+	for i := range values {
+		scanDest[i] = &values[i]
+	}
+
 	var results []map[string][]byte
 	for rows.Next() {
-		values := make([]any, len(columns))
-		scanDest := make([]any, len(columns))
-		for i := range values {
-			scanDest[i] = &values[i]
-		}
-
+		clear(values)
 		if err := rows.Scan(scanDest...); err != nil {
 			return nil, err
 		}
 
-		row := make(map[string][]byte)
+		row := make(map[string][]byte, len(columns))
 		for i, col := range columns {
 			switch v := values[i].(type) {
 			case []byte:
@@ -588,6 +648,12 @@ func (s *Session) QueryBytes(sqlOrArgs ...any) ([]map[string][]byte, error) {
 				row[col] = []byte(v)
 			case nil:
 				row[col] = nil
+			case int64:
+				row[col] = strconv.AppendInt(nil, v, 10)
+			case float64:
+				row[col] = strconv.AppendFloat(nil, v, 'g', -1, 64)
+			case bool:
+				row[col] = strconv.AppendBool(nil, v)
 			default:
 				row[col] = []byte(fmt.Sprintf("%v", v))
 			}
@@ -605,15 +671,20 @@ func (s *Session) Exist(bean ...any) (bool, error) {
 		table = s.resolveTable(bean[0])
 	}
 	if table == nil && s.table != "" {
-		table = &TableMeta{Name: s.table}
+		table = s.engine.Table(s.table)
+		if table == nil {
+			table = &TableMeta{Name: s.table}
+		}
 	}
 	if table == nil {
 		return false, errors.New("engine: no table specified for Exist")
 	}
 
-	b := NewBuilder(s.engine.driver)
+	b := acquireBuilder(s.engine.driver)
+	defer releaseBuilder(b)
+
 	b.WriteString("SELECT 1 FROM ")
-	b.WriteString(quoteIdent(table.Name, s.engine.driver))
+	b.WriteString(table.quoted(s.engine.driver))
 
 	var where []condition
 	if len(bean) > 0 && bean[0] != nil {
@@ -644,42 +715,52 @@ func (s *Session) resolveTable(bean any) *TableMeta {
 		if t := s.engine.Table(s.table); t != nil {
 			return t
 		}
-		// Return a minimal TableMeta with just the name
-		return s.engine.tableMeta(bean)
 	}
 	return s.engine.tableMeta(bean)
 }
 
-func (s *Session) buildSelectCols(table *TableMeta) string {
+func (s *Session) resolveTableByType(typ reflect.Type) *TableMeta {
+	if s.table != "" {
+		if t := s.engine.Table(s.table); t != nil {
+			return t
+		}
+	}
+	return s.engine.tableMetaByType(typ)
+}
+
+func (s *Session) writeSelectCols(b *Builder, table *TableMeta) {
 	if s.selectSt != "" {
-		return s.selectSt
+		b.WriteString(s.selectSt)
+		return
 	}
 
 	if len(s.cols) > 0 {
-		quoted := make([]string, len(s.cols))
 		for i, c := range s.cols {
-			quoted[i] = quoteIdent(c, s.engine.driver)
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			writeQuoteIdent(&b.buf, c, s.engine.driver)
 		}
-		return strings.Join(quoted, ", ")
+		return
 	}
 
 	if len(s.omitCols) > 0 {
-		omitSet := make(map[string]bool)
-		for _, c := range s.omitCols {
-			omitSet[c] = true
-		}
-		var cols []string
+		written := 0
 		for _, col := range table.Columns {
-			if !omitSet[col.Name] {
-				cols = append(cols, quoteIdent(col.Name, s.engine.driver))
+			if !s.colOmitted(col.Name) {
+				if written > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(col.quoted(s.engine.driver))
+				written++
 			}
 		}
-		if len(cols) > 0 {
-			return strings.Join(cols, ", ")
+		if written > 0 {
+			return
 		}
 	}
 
-	return "*"
+	b.Append('*')
 }
 
 func (s *Session) buildWhere(table *TableMeta, bean any) []condition {
@@ -722,11 +803,17 @@ func (s *Session) buildPKCondition(table *TableMeta) []condition {
 
 	// Composite PK
 	if pk, ok := s.pk.(PK); ok {
-		var conds []condition
+		conds := make([]condition, 0, len(table.PrimaryKey))
 		for i, pkCol := range table.PrimaryKey {
 			if i < len(pk) {
+				var q string
+				if c := table.colByName[pkCol]; c != nil {
+					q = c.eqCond(s.engine.driver)
+				} else {
+					q = quoteIdent(pkCol, s.engine.driver) + " = ?"
+				}
 				conds = append(conds, condition{
-					query: quoteIdent(pkCol, s.engine.driver) + " = ?",
+					query: q,
 					args:  []any{pk[i]},
 				})
 			}
@@ -736,8 +823,15 @@ func (s *Session) buildPKCondition(table *TableMeta) []condition {
 
 	// Single PK
 	if len(table.PrimaryKey) > 0 {
+		pkCol := table.PrimaryKey[0]
+		var q string
+		if c := table.colByName[pkCol]; c != nil {
+			q = c.eqCond(s.engine.driver)
+		} else {
+			q = quoteIdent(pkCol, s.engine.driver) + " = ?"
+		}
 		return []condition{{
-			query: quoteIdent(table.PrimaryKey[0], s.engine.driver) + " = ?",
+			query: q,
 			args:  []any{s.pk},
 		}}
 	}
@@ -767,12 +861,8 @@ func (s *Session) beanFieldConditions(bean any, table *TableMeta) []condition {
 			continue
 		}
 
-		fv := val.FieldByName(col.GoName)
-		if !fv.IsValid() {
-			continue
-		}
-
-		if fv.IsZero() {
+		fv := col.fieldValue(val, false)
+		if !fv.IsValid() || fv.IsZero() {
 			continue
 		}
 
@@ -788,7 +878,7 @@ func (s *Session) beanFieldConditions(bean any, table *TableMeta) []condition {
 		}
 
 		conds = append(conds, condition{
-			query: quoteIdent(col.Name, s.engine.driver) + " = ?",
+			query: col.eqCond(s.engine.driver),
 			args:  []any{v},
 		})
 	}
@@ -810,7 +900,7 @@ func (s *Session) addBeanConditions(bean any, table *TableMeta) {
 	}
 
 	for _, col := range table.Columns {
-		fv := val.FieldByName(col.GoName)
+		fv := col.fieldValue(val, false)
 		if !fv.IsValid() || fv.IsZero() {
 			continue
 		}
@@ -827,7 +917,7 @@ func (s *Session) addBeanConditions(bean any, table *TableMeta) {
 		}
 
 		s.wheres = append(s.wheres, condition{
-			query: quoteIdent(col.Name, s.engine.driver) + " = ?",
+			query: col.eqCond(s.engine.driver),
 			args:  []any{v},
 		})
 	}
@@ -835,13 +925,13 @@ func (s *Session) addBeanConditions(bean any, table *TableMeta) {
 
 func (s *Session) buildJoins(b *Builder) {
 	for _, j := range s.joins {
-		b.WriteString(" ")
+		b.Append(' ')
 		b.WriteString(strings.ToUpper(j.joinType))
 		b.WriteString(" JOIN ")
 		b.WriteString(j.table)
 		b.WriteString(" ON ")
 		if b.driver == "postgres" {
-			b.WriteString(replacePlaceholders(j.cond, &b.pcount))
+			writeReplacePlaceholders(&b.buf, j.cond, &b.pcount)
 		} else {
 			b.WriteString(j.cond)
 		}
@@ -859,10 +949,10 @@ func (s *Session) buildOrderBy(b *Builder) {
 			b.WriteString(", ")
 		}
 		// If it contains spaces, it's a raw expression
-		if strings.Contains(o.col, " ") {
+		if strings.IndexByte(o.col, ' ') >= 0 {
 			b.WriteString(o.col)
 		} else {
-			b.WriteString(quoteIdent(o.col, s.engine.driver))
+			writeQuoteIdent(&b.buf, o.col, s.engine.driver)
 			if o.desc {
 				b.WriteString(" DESC")
 			} else {
@@ -873,42 +963,49 @@ func (s *Session) buildOrderBy(b *Builder) {
 }
 
 func (s *Session) buildLimitOffset(b *Builder) {
+	var tmp [20]byte
 	if s.limit > 0 {
-		b.WriteString(fmt.Sprintf(" LIMIT %d", s.limit))
+		b.WriteString(" LIMIT ")
+		b.buf.Write(strconv.AppendInt(tmp[:0], int64(s.limit), 10))
 	}
 	if s.offset > 0 {
-		b.WriteString(fmt.Sprintf(" OFFSET %d", s.offset))
+		b.WriteString(" OFFSET ")
+		b.buf.Write(strconv.AppendInt(tmp[:0], int64(s.offset), 10))
 	}
 }
 
-func (s *Session) buildInsertValues(bean any, table *TableMeta) ([]string, []any) {
+func (s *Session) buildInsertValues(bean any, table *TableMeta) ([]*ColumnMeta, []any) {
 	val := reflect.ValueOf(bean)
 	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
-	var cols []string
-	var vals []any
+	cols := make([]*ColumnMeta, 0, len(table.Columns))
+	vals := make([]any, 0, len(table.Columns))
+	var now time.Time
 
 	for _, col := range table.Columns {
 		if col.IsAutoIncr {
 			continue
 		}
 
-		fv := val.FieldByName(col.GoName)
+		fv := col.fieldValue(val, false)
 		if !fv.IsValid() {
 			continue
 		}
 
 		// Handle specific column logic
 		if col.IsCreated || col.IsUpdated {
-			cols = append(cols, col.Name)
-			vals = append(vals, time.Now())
+			if now.IsZero() {
+				now = time.Now()
+			}
+			cols = append(cols, col)
+			vals = append(vals, now)
 			continue
 		}
 
 		if col.IsVersion {
-			cols = append(cols, col.Name)
+			cols = append(cols, col)
 			vals = append(vals, 1)
 			continue
 		}
@@ -928,14 +1025,15 @@ func (s *Session) buildInsertValues(bean any, table *TableMeta) ([]string, []any
 			continue
 		}
 
-		cols = append(cols, col.Name)
 		if col.IsJSON {
 			data, err := json.Marshal(fv.Interface())
 			if err != nil {
 				continue
 			}
+			cols = append(cols, col)
 			vals = append(vals, string(data))
 		} else {
+			cols = append(cols, col)
 			vals = append(vals, fv.Interface())
 		}
 	}
@@ -943,27 +1041,27 @@ func (s *Session) buildInsertValues(bean any, table *TableMeta) ([]string, []any
 	return cols, vals
 }
 
-func (s *Session) buildUpdateValues(bean any, table *TableMeta) ([]string, []any) {
+func (s *Session) buildUpdateValues(bean any, table *TableMeta) ([]*ColumnMeta, []any) {
 	val := reflect.ValueOf(bean)
 	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
-	var cols []string
-	var vals []any
+	cols := make([]*ColumnMeta, 0, len(table.Columns))
+	vals := make([]any, 0, len(table.Columns))
 
 	for _, col := range table.Columns {
 		if col.IsPrimaryKey {
 			continue
 		}
 
-		fv := val.FieldByName(col.GoName)
+		fv := col.fieldValue(val, false)
 		if !fv.IsValid() {
 			continue
 		}
 
 		if col.IsUpdated {
-			cols = append(cols, col.Name)
+			cols = append(cols, col)
 			vals = append(vals, time.Now())
 			continue
 		}
@@ -973,7 +1071,7 @@ func (s *Session) buildUpdateValues(bean any, table *TableMeta) ([]string, []any
 		}
 
 		if col.IsVersion {
-			cols = append(cols, col.Name)
+			cols = append(cols, col)
 			vals = append(vals, fv.Interface().(int)+1)
 			continue
 		}
@@ -991,14 +1089,15 @@ func (s *Session) buildUpdateValues(bean any, table *TableMeta) ([]string, []any
 			continue
 		}
 
-		cols = append(cols, col.Name)
 		if col.IsJSON {
 			data, err := json.Marshal(fv.Interface())
 			if err != nil {
 				continue
 			}
+			cols = append(cols, col)
 			vals = append(vals, string(data))
 		} else {
+			cols = append(cols, col)
 			vals = append(vals, fv.Interface())
 		}
 	}
@@ -1022,7 +1121,7 @@ func (s *Session) setAutoID(bean any, table *TableMeta, id int64) {
 
 	for _, col := range table.Columns {
 		if col.IsPrimaryKey || col.IsAutoIncr {
-			fv := val.FieldByName(col.GoName)
+			fv := col.fieldValue(val, true)
 			if fv.IsValid() && fv.CanSet() {
 				switch fv.Kind() {
 				case reflect.Int, reflect.Int64, reflect.Int32:
@@ -1039,8 +1138,14 @@ func (s *Session) scanRow(row *sql.Row, bean any, table *TableMeta) (bool, error
 		return s.scanRowDynamic(row, bean)
 	}
 
-	vals, fields := s.buildScanDest(bean, table)
-	err := row.Scan(vals...)
+	n := len(table.Columns)
+	rawVals := make([]any, n)
+	scanDest := make([]any, n)
+	for i := range rawVals {
+		scanDest[i] = &rawVals[i]
+	}
+
+	err := row.Scan(scanDest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1048,7 +1153,22 @@ func (s *Session) scanRow(row *sql.Row, bean any, table *TableMeta) (bool, error
 		return false, err
 	}
 
-	s.assignScanned(bean, fields, vals, table)
+	beanVal := reflect.ValueOf(bean)
+	if beanVal.Kind() == reflect.Pointer {
+		beanVal = beanVal.Elem()
+	}
+
+	for i, col := range table.Columns {
+		raw := rawVals[i]
+		if raw == nil {
+			continue
+		}
+		fv := col.fieldValue(beanVal, true)
+		if !fv.IsValid() || !fv.CanSet() {
+			continue
+		}
+		scanValue(raw, fv)
+	}
 	return true, nil
 }
 
@@ -1073,82 +1193,6 @@ func (s *Session) scanRowDynamic(row *sql.Row, bean any) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-func (s *Session) scanRows(rows *sql.Rows, columns []string, bean any, table *TableMeta) error {
-	vals := make([]any, len(columns))
-	for i := range vals {
-		vals[i] = new(any)
-	}
-
-	if err := rows.Scan(vals...); err != nil {
-		return err
-	}
-
-	beanVal := reflect.ValueOf(bean)
-	if beanVal.Kind() == reflect.Pointer {
-		beanVal = beanVal.Elem()
-	}
-
-	for i, colName := range columns {
-		raw := *(vals[i].(*any))
-		if raw == nil {
-			continue
-		}
-
-		col := table.colByName[colName]
-		if col == nil {
-			continue
-		}
-
-		fv := beanVal.FieldByName(col.GoName)
-		if !fv.IsValid() || !fv.CanSet() {
-			continue
-		}
-
-		if err := scanValue(raw, fv); err != nil {
-			return fmt.Errorf("scan column %s: %w", colName, err)
-		}
-	}
-
-	return nil
-}
-
-func (s *Session) buildScanDest(bean any, table *TableMeta) ([]any, []*ColumnMeta) {
-	// For SELECT *, scan all columns
-	vals := make([]any, len(table.Columns))
-	fields := make([]*ColumnMeta, len(table.Columns))
-
-	for i, col := range table.Columns {
-		vals[i] = new(any)
-		fields[i] = col
-	}
-
-	return vals, fields
-}
-
-func (s *Session) assignScanned(bean any, fields []*ColumnMeta, vals []any, table *TableMeta) {
-	beanVal := reflect.ValueOf(bean)
-	if beanVal.Kind() == reflect.Pointer {
-		beanVal = beanVal.Elem()
-	}
-
-	for i, col := range fields {
-		if col == nil {
-			continue
-		}
-		raw := *(vals[i].(*any))
-		if raw == nil {
-			continue
-		}
-
-		fv := beanVal.FieldByName(col.GoName)
-		if !fv.IsValid() || !fv.CanSet() {
-			continue
-		}
-
-		scanValue(raw, fv)
-	}
 }
 
 // exec delegates to tx or db.
@@ -1211,22 +1255,13 @@ func normalizeArgs(args []any) []any {
 // convertToPostgres converts ? placeholders to $N for PostgreSQL
 // when they haven't already been converted by the Builder.
 func convertToPostgres(query string) string {
-	if !strings.Contains(query, "?") {
+	if strings.IndexByte(query, '?') < 0 {
 		return query
 	}
 
 	var result strings.Builder
 	result.Grow(len(query) + 16)
 	n := 0
-
-	for i := 0; i < len(query); i++ {
-		if query[i] == '?' {
-			n++
-			fmt.Fprintf(&result, "$%d", n)
-		} else {
-			result.WriteByte(query[i])
-		}
-	}
-
+	writeReplacePlaceholders(&result, query, &n)
 	return result.String()
 }

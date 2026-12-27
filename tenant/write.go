@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"hanzo.ai/orm/query"
 )
@@ -77,17 +78,31 @@ func (d *DB) Update(ctx context.Context, table string, set Row, where Cond) (int
 	var n int64
 	err = d.run(ctx, false, func(x *query.Tx, org string) error {
 		b := newBuild(d.st, org)
-		assign := make([]string, len(cols))
+		var s strings.Builder
+		s.Grow(128)
+		s.WriteString("UPDATE ")
+		d.st.writeTable(&s, table)
+		s.WriteString(" SET ")
 		for i, c := range cols {
-			assign[i] = d.st.quote(c) + " = " + b.bind(set[c])
+			if i > 0 {
+				s.WriteString(", ")
+			}
+			d.st.writeQuote(&s, c)
+			s.WriteString(" = ")
+			b.writeBind(&s, set[c])
 		}
-		w, err := where.sql(b)
-		if err != nil {
+		s.WriteString(" WHERE (")
+		if err := where.writeSQL(&s, b); err != nil {
 			return err
 		}
-		text := "UPDATE " + d.st.table(table) + " SET " + strings.Join(assign, ", ") +
-			" WHERE " + and(w, b.scoped(table))
-		n, err = exec(ctx, x, text, b.params)
+		s.WriteByte(')')
+		if b.org != "" {
+			s.WriteString(" AND (")
+			b.writeScoped(&s, table)
+			s.WriteByte(')')
+		}
+		var err error
+		n, err = exec(ctx, x, s.String(), b.params)
 		return err
 	})
 	return n, err
@@ -105,11 +120,22 @@ func (d *DB) Delete(ctx context.Context, table string, where Cond) (int64, error
 	var n int64
 	err := d.run(ctx, false, func(x *query.Tx, org string) error {
 		b := newBuild(d.st, org)
-		w, err := where.sql(b)
-		if err != nil {
+		var s strings.Builder
+		s.Grow(96)
+		s.WriteString("DELETE FROM ")
+		d.st.writeTable(&s, table)
+		s.WriteString(" WHERE (")
+		if err := where.writeSQL(&s, b); err != nil {
 			return err
 		}
-		n, err = exec(ctx, x, "DELETE FROM "+d.st.table(table)+" WHERE "+and(w, b.scoped(table)), b.params)
+		s.WriteByte(')')
+		if b.org != "" {
+			s.WriteString(" AND (")
+			b.writeScoped(&s, table)
+			s.WriteByte(')')
+		}
+		var err error
+		n, err = exec(ctx, x, s.String(), b.params)
 		return err
 	})
 	return n, err
@@ -132,7 +158,9 @@ func (d *DB) insert(ctx context.Context, table string, row any, key []string, up
 			return false, fmt.Errorf("tenant: row for %s: %s must be a string", table, Column)
 		}
 		named = s
-		cols, vals = slices.Delete(cols, i, i+1), slices.Delete(vals, i, i+1)
+		// Clone cols before deleting so cached struct column slices are never mutated.
+		cols = slices.Delete(slices.Clone(cols), i, i+1)
+		vals = slices.Delete(vals, i, i+1)
 	}
 	for _, c := range cols {
 		if !t.has(c) {
@@ -153,36 +181,62 @@ func (d *DB) insert(ctx context.Context, table string, row any, key []string, up
 			return ErrForeignRow
 		}
 		b := newBuild(d.st, "")
-		names := []string{d.st.quote(Column)}
-		marks := []string{b.bind(org)}
-		for i, c := range cols {
-			names = append(names, d.st.quote(c))
-			marks = append(marks, b.bind(vals[i]))
+		var s strings.Builder
+		s.Grow(128 + len(cols)*24)
+		s.WriteString("INSERT INTO ")
+		d.st.writeTable(&s, table)
+		s.WriteString(" (")
+		d.st.writeQuote(&s, Column)
+		for _, c := range cols {
+			s.WriteString(", ")
+			d.st.writeQuote(&s, c)
 		}
-		text := "INSERT INTO " + d.st.table(table) + " (" + strings.Join(names, ", ") + ") VALUES (" + strings.Join(marks, ", ") + ")"
+		s.WriteString(") VALUES (")
+		b.writeBind(&s, org)
+		for _, v := range vals {
+			s.WriteString(", ")
+			b.writeBind(&s, v)
+		}
+		s.WriteByte(')')
 		if key != nil {
-			target := []string{d.st.quote(Column)}
+			s.WriteString(" ON CONFLICT (")
+			d.st.writeQuote(&s, Column)
 			for _, k := range key {
-				target = append(target, d.st.quote(k))
+				s.WriteString(", ")
+				d.st.writeQuote(&s, k)
 			}
-			text += " ON CONFLICT (" + strings.Join(target, ", ") + ") DO "
-			var assign []string
-			for _, c := range cols {
-				if update && !slices.Contains(key, c) {
-					assign = append(assign, d.st.quote(c)+" = excluded."+d.st.quote(c))
+			s.WriteString(") DO ")
+			updated := 0
+			if update {
+				for _, c := range cols {
+					if !slices.Contains(key, c) {
+						if updated == 0 {
+							s.WriteString("UPDATE SET ")
+						} else {
+							s.WriteString(", ")
+						}
+						d.st.writeQuote(&s, c)
+						s.WriteString(" = excluded.")
+						d.st.writeQuote(&s, c)
+						updated++
+					}
 				}
 			}
-			if len(assign) == 0 {
-				text += "NOTHING"
+			if updated == 0 {
+				s.WriteString("NOTHING")
 			} else {
 				// The conflict target already leads with org_id; the WHERE says it
 				// again at the row, so no reading of a conflict can update a row
 				// of another org.
-				text += "UPDATE SET " + strings.Join(assign, ", ") +
-					" WHERE " + d.st.quote(table) + "." + d.st.quote(Column) + " = excluded." + d.st.quote(Column)
+				s.WriteString(" WHERE ")
+				d.st.writeQuote(&s, table)
+				s.WriteByte('.')
+				d.st.writeQuote(&s, Column)
+				s.WriteString(" = excluded.")
+				d.st.writeQuote(&s, Column)
 			}
 		}
-		n, err = exec(ctx, x, text, b.params)
+		n, err = exec(ctx, x, s.String(), b.params)
 		return err
 	})
 	return n > 0, err
@@ -206,6 +260,47 @@ func (st *store) named(name string) (*Table, error) {
 		return nil, fmt.Errorf("tenant: table %s is not one of this store's tables", name)
 	}
 	return t, nil
+}
+
+type cachedField struct {
+	name string
+	path []int
+	idx  int // >= 0 for direct top-level field access via Value.Field
+}
+
+type cachedStructMeta struct {
+	cols    []string
+	fields  []cachedField
+	walkErr error
+	dupErr  error
+}
+
+var structMetaCache sync.Map // reflect.Type -> *cachedStructMeta
+
+func getStructMeta(t reflect.Type) *cachedStructMeta {
+	if cached, ok := structMetaCache.Load(t); ok {
+		return cached.(*cachedStructMeta)
+	}
+	meta := &cachedStructMeta{}
+	meta.walkErr = walk(t, nil, func(name string, path []int) {
+		idx := -1
+		if len(path) == 1 {
+			idx = path[0]
+		}
+		meta.cols = append(meta.cols, name)
+		meta.fields = append(meta.fields, cachedField{name: name, path: path, idx: idx})
+	})
+	if meta.walkErr == nil {
+		for i, c := range meta.cols {
+			if slices.Contains(meta.cols[:i], c) {
+				meta.dupErr = fmt.Errorf("column %s appears twice", c)
+				break
+			}
+		}
+	}
+	meta.cols = slices.Clip(meta.cols)
+	actual, _ := structMetaCache.LoadOrStore(t, meta)
+	return actual.(*cachedStructMeta)
 }
 
 // fields reads a row — a Row, or a struct or pointer to one — as columns and
@@ -233,21 +328,23 @@ func fields(row any) ([]string, []any, error) {
 	if v.Kind() != reflect.Struct {
 		return nil, nil, fmt.Errorf("a row is a tenant.Row or a struct, not %T", row)
 	}
-	var cols []string
-	var vals []any
-	err := walk(v.Type(), nil, func(name string, path []int) {
-		cols = append(cols, name)
-		vals = append(vals, v.FieldByIndex(path).Interface())
-	})
-	if err != nil {
-		return nil, nil, err
+	meta := getStructMeta(v.Type())
+	if meta.walkErr != nil {
+		return nil, nil, meta.walkErr
 	}
-	for i, c := range cols {
-		if slices.Contains(cols[:i], c) {
-			return nil, nil, fmt.Errorf("column %s appears twice", c)
+	if meta.dupErr != nil {
+		return nil, nil, meta.dupErr
+	}
+	vals := make([]any, len(meta.fields))
+	for i := range meta.fields {
+		f := &meta.fields[i]
+		if f.idx >= 0 {
+			vals[i] = v.Field(f.idx).Interface()
+		} else {
+			vals[i] = v.FieldByIndex(f.path).Interface()
 		}
 	}
-	return cols, vals, nil
+	return meta.cols, vals, nil
 }
 
 // columnsOf is the default projection of T: the columns its fields map to.
@@ -258,12 +355,14 @@ func columnsOf(t reflect.Type) ([]string, error) {
 	if t.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("tenant: rows read into a struct, not %s", t)
 	}
-	var cols []string
-	err := walk(t, nil, func(name string, _ []int) { cols = append(cols, name) })
-	if err == nil && len(cols) == 0 {
-		err = fmt.Errorf("tenant: %s maps no column", t)
+	meta := getStructMeta(t)
+	if meta.walkErr != nil {
+		return nil, meta.walkErr
 	}
-	return cols, err
+	if len(meta.cols) == 0 {
+		return nil, fmt.Errorf("tenant: %s maps no column", t)
+	}
+	return meta.cols, nil
 }
 
 // walk visits the column fields of t the way the scanner maps them: exported

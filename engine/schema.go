@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -28,6 +27,71 @@ type ColumnMeta struct {
 	Default      string
 	Length       int
 	Index        string // index name, empty = no index
+
+	fieldIndex []int  // cached struct field index path (supports embedded structs)
+	fieldIdx   int    // >= 0 for top-level direct field access via Value.Field
+	quotedPG   string // pre-quoted identifier for postgres/sqlite
+	quotedMy   string // pre-quoted identifier for mysql
+	eqPG       string // pre-built `"col" = ?`
+	eqMy       string // pre-built `` `col` = ? ``
+}
+
+func (c *ColumnMeta) initCached() {
+	c.quotedPG = quoteIdent(c.Name, "postgres")
+	c.quotedMy = quoteIdent(c.Name, "mysql")
+	c.eqPG = c.quotedPG + " = ?"
+	c.eqMy = c.quotedMy + " = ?"
+}
+
+func (c *ColumnMeta) quoted(driver string) string {
+	if driver == "mysql" {
+		if c.quotedMy != "" {
+			return c.quotedMy
+		}
+		return quoteIdent(c.Name, driver)
+	}
+	if c.quotedPG != "" {
+		return c.quotedPG
+	}
+	return quoteIdent(c.Name, driver)
+}
+
+func (c *ColumnMeta) eqCond(driver string) string {
+	if driver == "mysql" {
+		if c.eqMy != "" {
+			return c.eqMy
+		}
+		return quoteIdent(c.Name, driver) + " = ?"
+	}
+	if c.eqPG != "" {
+		return c.eqPG
+	}
+	return quoteIdent(c.Name, driver) + " = ?"
+}
+
+// fieldValue resolves this column's field on a struct reflect.Value using the
+// cached field index path (O(1) for top-level fields) instead of FieldByName.
+func (c *ColumnMeta) fieldValue(val reflect.Value, allocEmbedded bool) reflect.Value {
+	if len(c.fieldIndex) == 0 {
+		return val.FieldByName(c.GoName)
+	}
+	if c.fieldIdx >= 0 {
+		return val.Field(c.fieldIdx)
+	}
+	cur := val
+	for _, idx := range c.fieldIndex {
+		if cur.Kind() == reflect.Pointer {
+			if cur.IsNil() {
+				if !allocEmbedded || !cur.CanSet() {
+					return reflect.Value{}
+				}
+				cur.Set(reflect.New(cur.Type().Elem()))
+			}
+			cur = cur.Elem()
+		}
+		cur = cur.Field(idx)
+	}
+	return cur
 }
 
 // TableMeta holds metadata for a table.
@@ -36,7 +100,30 @@ type TableMeta struct {
 	Columns    []*ColumnMeta
 	PrimaryKey []string // column names
 	colByName  map[string]*ColumnMeta
+	quotedPG   string
+	quotedMy   string
 }
+
+func (t *TableMeta) setName(name string) {
+	t.Name = name
+	t.quotedPG = quoteIdent(name, "postgres")
+	t.quotedMy = quoteIdent(name, "mysql")
+}
+
+func (t *TableMeta) quoted(driver string) string {
+	if driver == "mysql" {
+		if t.quotedMy != "" {
+			return t.quotedMy
+		}
+		return quoteIdent(t.Name, driver)
+	}
+	if t.quotedPG != "" {
+		return t.quotedPG
+	}
+	return quoteIdent(t.Name, driver)
+}
+
+var timeType = reflect.TypeFor[time.Time]()
 
 // Column returns a column by name.
 func (t *TableMeta) Column(name string) *ColumnMeta {
@@ -50,11 +137,12 @@ func parseTableMeta(typ reflect.Type, mapper names.Mapper) *TableMeta {
 	}
 
 	meta := &TableMeta{
-		Name:      mapper.Obj2Table(typ.Name()),
-		colByName: make(map[string]*ColumnMeta),
+		Columns:   make([]*ColumnMeta, 0, typ.NumField()),
+		colByName: make(map[string]*ColumnMeta, typ.NumField()),
 	}
+	meta.setName(mapper.Obj2Table(typ.Name()))
 
-	parseFields(typ, meta, mapper, "")
+	parseFields(typ, meta, mapper, "", nil)
 
 	// If no primary key was explicitly set, check for "Id" or "ID" field
 	if len(meta.PrimaryKey) == 0 {
@@ -71,13 +159,16 @@ func parseTableMeta(typ reflect.Type, mapper names.Mapper) *TableMeta {
 }
 
 // parseFields recursively extracts column metadata from struct fields.
-func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix string) {
-	for field := range typ.Fields() {
+func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix string, indexPrefix []int) {
+	for i := range typ.NumField() {
+		field := typ.Field(i)
 
 		// Skip unexported
 		if !field.IsExported() {
 			continue
 		}
+
+		path := append(slices.Clip(indexPrefix), i)
 
 		// Handle embedded structs (flatten)
 		if field.Anonymous {
@@ -85,8 +176,8 @@ func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix 
 			if ft.Kind() == reflect.Pointer {
 				ft = ft.Elem()
 			}
-			if ft.Kind() == reflect.Struct && ft != reflect.TypeFor[time.Time]() {
-				parseFields(ft, meta, mapper, prefix)
+			if ft.Kind() == reflect.Struct && ft != timeType {
+				parseFields(ft, meta, mapper, prefix, path)
 				continue
 			}
 		}
@@ -108,10 +199,16 @@ func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix 
 			continue
 		}
 
+		fieldIdx := -1
+		if len(path) == 1 {
+			fieldIdx = path[0]
+		}
 		col := &ColumnMeta{
-			GoName: field.Name,
-			GoType: field.Type,
-			Name:   prefix + mapper.Obj2Table(field.Name),
+			GoName:     field.Name,
+			GoType:     field.Type,
+			Name:       prefix + mapper.Obj2Table(field.Name),
+			fieldIndex: path,
+			fieldIdx:   fieldIdx,
 		}
 
 		// Parse xorm struct tag
@@ -130,7 +227,7 @@ func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix 
 			col.IsJSON = true
 			col.SQLType = "TEXT"
 		case reflect.Struct:
-			if field.Type != reflect.TypeFor[time.Time]() {
+			if field.Type != timeType {
 				col.IsJSON = true
 				col.SQLType = "TEXT"
 			}
@@ -148,6 +245,7 @@ func parseFields(typ reflect.Type, meta *TableMeta, mapper names.Mapper, prefix 
 			col.IsVersion = true
 		}
 
+		col.initCached()
 		meta.Columns = append(meta.Columns, col)
 		meta.colByName[col.Name] = col
 
@@ -213,8 +311,9 @@ func extractParen(s string) string {
 
 // isTypeName checks if a string looks like a SQL type name.
 func isTypeName(s string) bool {
-	types := []string{
-		"varchar", "char", "text", "mediumtext", "longtext",
+	base, _, _ := strings.Cut(s, "(")
+	switch base {
+	case "varchar", "char", "text", "mediumtext", "longtext",
 		"int", "integer", "bigint", "smallint", "tinyint",
 		"float", "double", "real", "decimal", "numeric",
 		"bool", "boolean",
@@ -223,11 +322,10 @@ func isTypeName(s string) bool {
 		"json", "jsonb",
 		"uuid",
 		"serial", "bigserial",
-		"bytea",
+		"bytea":
+		return true
 	}
-
-	base, _, _ := strings.Cut(s, "(")
-	return slices.Contains(types, base)
+	return false
 }
 
 // mapXormType maps xorm type names to PostgreSQL types.
@@ -286,7 +384,7 @@ func goTypeToSQL(t reflect.Type, driver string) string {
 	}
 
 	// Handle time.Time
-	if t == reflect.TypeFor[time.Time]() {
+	if t == timeType {
 		if driver == "sqlite" {
 			return "DATETIME"
 		}
@@ -422,12 +520,53 @@ func generateAlterTableSQL(table *TableMeta, existing map[string]bool, driver st
 
 // quoteIdent quotes an identifier for the given driver.
 func quoteIdent(name, driver string) string {
-	switch driver {
-	case "postgres":
-		return fmt.Sprintf(`"%s"`, strings.ReplaceAll(name, `"`, `""`))
-	case "mysql":
-		return fmt.Sprintf("`%s`", strings.ReplaceAll(name, "`", "``"))
-	default: // sqlite
-		return fmt.Sprintf(`"%s"`, strings.ReplaceAll(name, `"`, `""`))
+	if driver == "mysql" {
+		if strings.IndexByte(name, '`') < 0 {
+			return "`" + name + "`"
+		}
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 	}
+	if strings.IndexByte(name, '"') < 0 {
+		return `"` + name + `"`
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// writeQuoteIdent appends a quoted identifier directly to b without allocations.
+func writeQuoteIdent(b *strings.Builder, name, driver string) {
+	if driver == "mysql" {
+		b.WriteByte('`')
+		if strings.IndexByte(name, '`') < 0 {
+			b.WriteString(name)
+		} else {
+			for {
+				idx := strings.IndexByte(name, '`')
+				if idx < 0 {
+					b.WriteString(name)
+					break
+				}
+				b.WriteString(name[:idx])
+				b.WriteString("``")
+				name = name[idx+1:]
+			}
+		}
+		b.WriteByte('`')
+		return
+	}
+	b.WriteByte('"')
+	if strings.IndexByte(name, '"') < 0 {
+		b.WriteString(name)
+	} else {
+		for {
+			idx := strings.IndexByte(name, '"')
+			if idx < 0 {
+				b.WriteString(name)
+				break
+			}
+			b.WriteString(name[:idx])
+			b.WriteString(`""`)
+			name = name[idx+1:]
+		}
+	}
+	b.WriteByte('"')
 }

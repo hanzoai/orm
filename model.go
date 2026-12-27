@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -62,10 +65,14 @@ func (m *Model[T]) SetNamespace(ns string) {
 	m.namespace = ns
 }
 
+// ormModel enables zero-reflection extraction of embedded *Model[T] in getModel[T].
+func (m *Model[T]) ormModel() *Model[T] {
+	return m
+}
+
 // Kind returns the registered kind string for T.
 func (m Model[T]) Kind() string {
-	var zero T
-	typ := reflect.TypeOf(zero)
+	typ := reflect.TypeFor[T]()
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
@@ -207,8 +214,10 @@ func (m *Model[T]) PutCtx(ctx context.Context) error {
 	entity := m.self()
 
 	// Auto-serialize underscore fields before save
-	if err := SerializeFields(entity); err != nil {
-		return fmt.Errorf("orm: serialize: %w", err)
+	if meta, ok := LookupType(reflect.TypeFor[T]()); ok && len(meta.serializedFields) > 0 {
+		if err := serializeFieldsWithMeta(entity, meta); err != nil {
+			return fmt.Errorf("orm: serialize: %w", err)
+		}
 	}
 
 	key, err := m.db.Put(ctx, m.Key(), entity)
@@ -270,10 +279,16 @@ func (m *Model[T]) MustCreate() {
 // The hooks receive the old entity state (from last DB load) for diffing.
 func (m *Model[T]) UpdateCtx(ctx context.Context) error {
 	entity := m.self()
-	old := m.oldFromSnapshot()
+	beforeHook, hasBefore := any(entity).(BeforeUpdater[T])
+	afterHook, hasAfter := any(entity).(AfterUpdater[T])
 
-	if hook, ok := any(entity).(BeforeUpdater[T]); ok {
-		if err := hook.BeforeUpdate(old); err != nil {
+	var old *T
+	if hasBefore || hasAfter {
+		old = m.oldFromSnapshot()
+	}
+
+	if hasBefore {
+		if err := beforeHook.BeforeUpdate(old); err != nil {
 			return err
 		}
 	}
@@ -282,8 +297,8 @@ func (m *Model[T]) UpdateCtx(ctx context.Context) error {
 		return err
 	}
 
-	if hook, ok := any(entity).(AfterUpdater[T]); ok {
-		if err := hook.AfterUpdate(old); err != nil {
+	if hasAfter {
+		if err := afterHook.AfterUpdate(old); err != nil {
 			return err
 		}
 	}
@@ -357,7 +372,10 @@ func (m *Model[T]) Get(key Key) error {
 	m.captureSnapshot()
 
 	// Auto-deserialize underscore fields after load
-	return DeserializeFields(entity)
+	if meta, ok := LookupType(reflect.TypeFor[T]()); ok && len(meta.serializedFields) > 0 {
+		return deserializeFieldsWithMeta(entity, meta)
+	}
+	return nil
 }
 
 // GetById loads the entity by its string ID.
@@ -380,7 +398,10 @@ func (m *Model[T]) GetById(id string) error {
 	m.captureSnapshot()
 
 	// Auto-deserialize
-	return DeserializeFields(entity)
+	if meta, ok := LookupType(reflect.TypeFor[T]()); ok && len(meta.serializedFields) > 0 {
+		return deserializeFieldsWithMeta(entity, meta)
+	}
+	return nil
 }
 
 // GetByIdForUpdate is GetById + row-level exclusive lock. Only valid inside
@@ -395,7 +416,10 @@ func (m *Model[T]) GetByIdForUpdate(id string) error {
 	}
 	m.SetKey(key)
 	m.captureSnapshot()
-	return DeserializeFields(entity)
+	if meta, ok := LookupType(reflect.TypeFor[T]()); ok && len(meta.serializedFields) > 0 {
+		return deserializeFieldsWithMeta(entity, meta)
+	}
+	return nil
 }
 
 // Exists checks if the entity exists in the database.
@@ -458,15 +482,36 @@ func (m *Model[T]) mockPut() error {
 }
 
 // models holds metadata for every registered model type.
-var models = &registry{
-	byKind: make(map[string]*Meta),
-	byType: make(map[reflect.Type]*Meta),
-}
+// Writes are serialized by mu and publish copy-on-write maps via atomic pointers
+// so Lookup/LookupType on the hot path are completely lock-free.
+var models = newRegistry()
 
 type registry struct {
-	mu     sync.RWMutex
-	byKind map[string]*Meta
-	byType map[reflect.Type]*Meta
+	mu     sync.Mutex
+	byKind atomic.Pointer[map[string]*Meta]
+	byType atomic.Pointer[map[reflect.Type]*Meta]
+}
+
+func newRegistry() *registry {
+	r := &registry{}
+	k := make(map[string]*Meta)
+	t := make(map[reflect.Type]*Meta)
+	r.byKind.Store(&k)
+	r.byType.Store(&t)
+	return r
+}
+
+// parsedDefault holds a pre-parsed struct tag default value with its cached field index.
+type parsedDefault struct {
+	fieldIndex int
+	kind       reflect.Kind
+	isDuration bool
+	strVal     string
+	intVal     int64
+	uintVal    uint64
+	floatVal   float64
+	boolVal    bool
+	durVal     time.Duration
 }
 
 // Meta holds parsed metadata for a registered model type.
@@ -481,6 +526,9 @@ type Meta struct {
 	Serialized  map[string]string // JSON field name → underscore field name
 	Indexes     []string          // JSON paths of fields tagged orm:"index"
 	CacheConfig *CacheConfig      // per-model cache settings (nil = use global)
+
+	parsedDefaults   []parsedDefault
+	serializedFields []serializedField
 }
 
 // CacheConfig controls per-model caching behavior.
@@ -501,8 +549,7 @@ type serializedField struct {
 // Register records type T under the given kind string.
 // Must be called from init() or before any ORM operations.
 func Register[T any](kind string, opts ...Option[T]) {
-	var zero T
-	typ := reflect.TypeOf(zero)
+	typ := reflect.TypeFor[T]()
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
@@ -525,19 +572,23 @@ func Register[T any](kind string, opts ...Option[T]) {
 	models.mu.Lock()
 	defer models.mu.Unlock()
 
-	if existing, ok := models.byKind[kind]; ok {
+	curKind := *models.byKind.Load()
+	if existing, ok := curKind[kind]; ok {
 		panic(fmt.Sprintf("orm: kind %q already registered by type %v", kind, existing.Type))
 	}
 
-	models.byKind[kind] = meta
-	models.byType[typ] = meta
+	nextKind := maps.Clone(curKind)
+	nextKind[kind] = meta
+	models.byKind.Store(&nextKind)
+
+	nextType := maps.Clone(*models.byType.Load())
+	nextType[typ] = meta
+	models.byType.Store(&nextType)
 }
 
 // MustLookup returns the metadata for kind or panics.
 func MustLookup(kind string) *Meta {
-	models.mu.RLock()
-	defer models.mu.RUnlock()
-	meta, ok := models.byKind[kind]
+	meta, ok := (*models.byKind.Load())[kind]
 	if !ok {
 		panic(fmt.Sprintf("orm: kind %q not registered", kind))
 	}
@@ -546,9 +597,7 @@ func MustLookup(kind string) *Meta {
 
 // Lookup returns the metadata for kind.
 func Lookup(kind string) (*Meta, bool) {
-	models.mu.RLock()
-	defer models.mu.RUnlock()
-	meta, ok := models.byKind[kind]
+	meta, ok := (*models.byKind.Load())[kind]
 	return meta, ok
 }
 
@@ -557,21 +606,67 @@ func LookupType(typ reflect.Type) (*Meta, bool) {
 	if typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
 	}
-	models.mu.RLock()
-	defer models.mu.RUnlock()
-	meta, ok := models.byType[typ]
+	meta, ok := (*models.byType.Load())[typ]
 	return meta, ok
 }
 
 // Kinds returns all registered kind strings.
 func Kinds() []string {
-	models.mu.RLock()
-	defer models.mu.RUnlock()
-	kinds := make([]string, 0, len(models.byKind))
-	for k := range models.byKind {
+	cur := *models.byKind.Load()
+	kinds := make([]string, 0, len(cur))
+	for k := range cur {
 		kinds = append(kinds, k)
 	}
 	return kinds
+}
+
+var durationType = reflect.TypeFor[time.Duration]()
+
+func parseDefaultSpec(fieldIdx int, f reflect.StructField, s string) (parsedDefault, bool) {
+	d := parsedDefault{fieldIndex: fieldIdx, kind: f.Type.Kind()}
+	switch d.kind {
+	case reflect.String:
+		d.strVal = s
+		return d, true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if f.Type == durationType {
+			dur, err := time.ParseDuration(s)
+			if err != nil {
+				return parsedDefault{}, false
+			}
+			d.isDuration = true
+			d.durVal = dur
+			return d, true
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return parsedDefault{}, false
+		}
+		d.intVal = n
+		return d, true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return parsedDefault{}, false
+		}
+		d.uintVal = n
+		return d, true
+	case reflect.Float32, reflect.Float64:
+		n, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return parsedDefault{}, false
+		}
+		d.floatVal = n
+		return d, true
+	case reflect.Bool:
+		b, err := strconv.ParseBool(s)
+		if err != nil {
+			return parsedDefault{}, false
+		}
+		d.boolVal = b
+		return d, true
+	}
+	return parsedDefault{}, false
 }
 
 // parseStructTags scans T for orm:"..." tags.
@@ -589,13 +684,15 @@ func parseStructTags(typ reflect.Type, meta *Meta) {
 		typ = typ.Elem()
 	}
 
-	// Build a set of field names for sibling detection
-	fieldNames := make(map[string]bool, typ.NumField())
-	for field := range typ.Fields() {
-		fieldNames[field.Name] = true
+	// Build a map of field names → index for sibling detection
+	numFields := typ.NumField()
+	fieldIndexByName := make(map[string]int, numFields)
+	for i := range numFields {
+		fieldIndexByName[typ.Field(i).Name] = i
 	}
 
-	for f := range typ.Fields() {
+	for i := range numFields {
+		f := typ.Field(i)
 
 		// Skip unexported
 		if !f.IsExported() {
@@ -610,6 +707,9 @@ func parseStructTags(typ reflect.Type, meta *Meta) {
 
 				if after, ok := strings.CutPrefix(part, "default:"); ok {
 					meta.Defaults[f.Name] = after
+					if pd, ok := parseDefaultSpec(i, f, after); ok {
+						meta.parsedDefaults = append(meta.parsedDefaults, pd)
+					}
 				}
 
 				if part == "index" {
@@ -620,8 +720,16 @@ func parseStructTags(typ reflect.Type, meta *Meta) {
 
 				if part == "serialize" {
 					underscoreName := f.Name + "_"
-					if fieldNames[underscoreName] {
-						meta.Serialized[f.Name] = underscoreName
+					if storageIdx, ok := fieldIndexByName[underscoreName]; ok {
+						if _, exists := meta.Serialized[f.Name]; !exists {
+							meta.Serialized[f.Name] = underscoreName
+							meta.serializedFields = append(meta.serializedFields, serializedField{
+								JSONField:       f.Name,
+								StorageField:    underscoreName,
+								JSONFieldIndex:  i,
+								StorageFieldIdx: storageIdx,
+							})
+						}
 					}
 				}
 			}
@@ -631,10 +739,16 @@ func parseStructTags(typ reflect.Type, meta *Meta) {
 		dsTag := f.Tag.Get("datastore")
 		if dsTag == "-" && !strings.HasSuffix(f.Name, "_") {
 			underscoreName := f.Name + "_"
-			if fieldNames[underscoreName] {
+			if storageIdx, ok := fieldIndexByName[underscoreName]; ok {
 				// Don't overwrite explicit orm:"serialize"
 				if _, exists := meta.Serialized[f.Name]; !exists {
 					meta.Serialized[f.Name] = underscoreName
+					meta.serializedFields = append(meta.serializedFields, serializedField{
+						JSONField:       f.Name,
+						StorageField:    underscoreName,
+						JSONFieldIndex:  i,
+						StorageFieldIdx: storageIdx,
+					})
 				}
 			}
 		}
@@ -658,6 +772,8 @@ func jsonName(f reflect.StructField) string {
 func resetRegistry() {
 	models.mu.Lock()
 	defer models.mu.Unlock()
-	models.byKind = make(map[string]*Meta)
-	models.byType = make(map[reflect.Type]*Meta)
+	k := make(map[string]*Meta)
+	t := make(map[reflect.Type]*Meta)
+	models.byKind.Store(&k)
+	models.byType.Store(&t)
 }

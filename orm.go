@@ -16,17 +16,11 @@ func New[T any](db DB) *T {
 		m.Init(db)
 	}
 
-	// Apply defaults (tags + custom)
-	ApplyDefaults(entity)
-
-	// Apply custom init
-	var zero T
-	typ := reflect.TypeOf(zero)
-	if typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	if meta, ok := LookupType(typ); ok && meta.InitFn != nil {
-		meta.InitFn(db, entity)
+	if meta, ok := LookupType(reflect.TypeFor[T]()); ok {
+		applyDefaultsWithMeta(entity, meta)
+		if meta.InitFn != nil {
+			meta.InitFn(db, entity)
+		}
 	}
 
 	return entity
@@ -145,41 +139,18 @@ func TypedQuery[T any](db DB) *ModelQuery[T] {
 
 // Kind returns the registered kind string for type T.
 func Kind[T any]() string {
-	var zero T
-	typ := reflect.TypeOf(zero)
-	if typ.Kind() == reflect.Pointer {
-		typ = typ.Elem()
-	}
-	meta, ok := LookupType(typ)
+	meta, ok := LookupType(reflect.TypeFor[T]())
 	if !ok {
 		panic("orm: type not registered")
 	}
 	return meta.Kind
 }
 
-// getModel extracts the embedded *Model[T] from entity.
+// getModel extracts the embedded *Model[T] from entity without reflection.
 // Returns nil if T does not embed Model[T].
 func getModel[T any](entity *T) *Model[T] {
-	val := reflect.ValueOf(entity).Elem()
-
-	// Check if first field is Model[T]
-	if val.NumField() > 0 {
-		first := val.Field(0)
-		if first.CanAddr() {
-			if m, ok := first.Addr().Interface().(*Model[T]); ok {
-				return m
-			}
-		}
+	if h, ok := any(entity).(interface{ ormModel() *Model[T] }); ok {
+		return h.ormModel()
 	}
-
-	// Search all fields
-	for _, f := range val.Fields() {
-		if f.CanAddr() {
-			if m, ok := f.Addr().Interface().(*Model[T]); ok {
-				return m
-			}
-		}
-	}
-
 	return nil
 }

@@ -1,6 +1,9 @@
 package orm
 
-import "context"
+import (
+	"context"
+	"reflect"
+)
 
 // ModelQuery is a typed query wrapper for a single model type.
 // It provides a fluent interface for filtering, ordering, and retrieving entities.
@@ -102,13 +105,17 @@ func (q *ModelQuery[T]) GetAll(ctx context.Context) ([]*T, error) {
 	}
 
 	// Wire up each entity
+	meta, _ := LookupType(reflect.TypeFor[T]())
+	hasSer := meta != nil && len(meta.serializedFields) > 0
 	for i, entity := range items {
 		m := getModel[T](entity)
 		if m != nil && i < len(keys) {
 			m.SetKey(keys[i])
 			m.Init(q.model.db)
 			m.captureSnapshot()
-			DeserializeFields(entity)
+			if hasSer {
+				deserializeFieldsWithMeta(entity, meta)
+			}
 		}
 	}
 

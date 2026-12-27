@@ -20,10 +20,11 @@ func ident(s string) error {
 	if len(s) > maxIdent {
 		return fmt.Errorf("identifier %.20q… is longer than %d bytes", s, maxIdent)
 	}
-	for i, r := range s {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		switch {
-		case r >= 'a' && r <= 'z', r == '_':
-		case r >= '0' && r <= '9' && i > 0:
+		case c >= 'a' && c <= 'z', c == '_':
+		case c >= '0' && c <= '9' && i > 0:
 		default:
 			return fmt.Errorf("identifier %q: only lowercase letters, digits and _", s)
 		}
@@ -46,6 +47,31 @@ func ref(s string) error {
 // quote renders a validated identifier.
 func (st *store) quote(name string) string { return st.dialect.Quote(name) }
 
+// writeQuote writes a validated identifier directly into dst without allocations.
+func (st *store) writeQuote(dst *strings.Builder, name string) {
+	q := byte('`')
+	if st.pg {
+		q = '"'
+	}
+	dst.WriteByte(q)
+	if strings.IndexByte(name, q) < 0 {
+		dst.WriteString(name)
+	} else {
+		for {
+			idx := strings.IndexByte(name, q)
+			if idx < 0 {
+				dst.WriteString(name)
+				break
+			}
+			dst.WriteString(name[:idx])
+			dst.WriteByte(q)
+			dst.WriteByte(q)
+			name = name[idx+1:]
+		}
+	}
+	dst.WriteByte(q)
+}
+
 // col renders a validated column reference.
 func (st *store) col(s string) string {
 	if q, n, ok := strings.Cut(s, "."); ok {
@@ -54,12 +80,32 @@ func (st *store) col(s string) string {
 	return st.quote(s)
 }
 
+// writeCol writes a validated column reference directly into dst.
+func (st *store) writeCol(dst *strings.Builder, s string) {
+	if q, n, ok := strings.Cut(s, "."); ok {
+		st.writeQuote(dst, q)
+		dst.WriteByte('.')
+		st.writeQuote(dst, n)
+		return
+	}
+	st.writeQuote(dst, s)
+}
+
 // table renders a table's name, qualified by the schema on PostgreSQL.
 func (st *store) table(name string) string {
 	if st.pg {
 		return st.quote(st.schema) + "." + st.quote(name)
 	}
 	return st.quote(name)
+}
+
+// writeTable writes a table's name, qualified by schema on PostgreSQL, into dst.
+func (st *store) writeTable(dst *strings.Builder, name string) {
+	if st.pg {
+		st.writeQuote(dst, st.schema)
+		dst.WriteByte('.')
+	}
+	st.writeQuote(dst, name)
 }
 
 // source is a table a statement reads: its name and the name the statement
@@ -98,4 +144,11 @@ func (st *store) parseSource(s string) (source, error) {
 // from renders a source for FROM or JOIN.
 func (st *store) from(src source) string {
 	return st.table(src.table) + " AS " + st.quote(src.alias)
+}
+
+// writeFrom writes a source for FROM or JOIN directly into dst.
+func (st *store) writeFrom(dst *strings.Builder, src source) {
+	st.writeTable(dst, src.table)
+	dst.WriteString(" AS ")
+	st.writeQuote(dst, src.alias)
 }

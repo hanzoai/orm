@@ -17,12 +17,27 @@ import (
 // this package make one — because a condition is SQL, and SQL a caller wrote
 // could name another org's rows.
 type Cond interface {
-	sql(b *build) (string, error)
+	writeSQL(dst *strings.Builder, b *build) error
 }
 
 // Ref names a column as a value: the other side of a join's ON, or the outer
 // row a subquery is correlated with.
 type Ref string
+
+// Precomputed parameter names and placeholders avoid heap allocations on the hot path.
+var (
+	paramNames  [64]string
+	paramMarks  [64]string
+	likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+)
+
+func init() {
+	for i := range paramNames {
+		s := "p" + strconv.Itoa(i)
+		paramNames[i] = s
+		paramMarks[i] = "{:" + s + "}"
+	}
+}
 
 // build is one statement being rendered: the store, the org it acts for ("" on
 // the platform, where nothing is constrained), and its bound values.
@@ -33,49 +48,74 @@ type build struct {
 }
 
 func newBuild(st *store, org string) *build {
-	return &build{st: st, org: org, params: query.Params{}}
+	return &build{st: st, org: org, params: make(query.Params, 8)}
 }
 
-// bind binds v and returns its placeholder.
-func (b *build) bind(v any) string {
-	name := "p" + strconv.Itoa(len(b.params))
+// writeBind binds v and writes its placeholder directly into dst.
+func (b *build) writeBind(dst *strings.Builder, v any) {
+	n := len(b.params)
+	if n < len(paramNames) {
+		b.params[paramNames[n]] = value(v)
+		dst.WriteString(paramMarks[n])
+		return
+	}
+	name := "p" + strconv.Itoa(n)
 	b.params[name] = value(v)
-	return "{:" + name + "}"
+	dst.WriteString("{:")
+	dst.WriteString(name)
+	dst.WriteByte('}')
 }
 
-// scoped is the tenant constraint on the source a statement calls alias, or ""
-// on the platform.
-func (b *build) scoped(alias string) string {
+// writeScoped writes the tenant constraint on alias into dst, reporting whether
+// anything was written (false on the platform scope).
+func (b *build) writeScoped(dst *strings.Builder, alias string) bool {
 	if b.org == "" {
-		return ""
+		return false
 	}
 	b.params["org"] = b.org
-	return b.st.quote(alias) + "." + b.st.quote(Column) + " = {:org}"
-}
-
-// and conjoins rendered conditions, dropping empty ones.
-func and(parts ...string) string {
-	var kept []string
-	for _, p := range parts {
-		if p != "" {
-			kept = append(kept, "("+p+")")
-		}
-	}
-	return strings.Join(kept, " AND ")
+	b.st.writeQuote(dst, alias)
+	dst.WriteByte('.')
+	b.st.writeQuote(dst, Column)
+	dst.WriteString(" = {:org}")
+	return true
 }
 
 // value converts v to what a driver binds: composite values — a slice other
 // than []byte, a map, a struct that is not a time and has no Valuer — are
 // stored as JSON text, which is also what the scanner decodes them from.
 func value(v any) any {
-	if v == nil {
+	switch x := v.(type) {
+	case nil:
 		return nil
-	}
-	if _, ok := v.(driver.Valuer); ok {
-		return v
-	}
-	if _, ok := v.(time.Time); ok {
-		return v
+	case string, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8, float64, float32, bool, []byte, time.Time:
+		return x
+	case *string:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *int64:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *int:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *float64:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *bool:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case driver.Valuer:
+		return x
 	}
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Pointer {
@@ -105,20 +145,30 @@ type compare struct {
 	v       any
 }
 
-func (c compare) sql(b *build) (string, error) {
+func (c compare) writeSQL(dst *strings.Builder, b *build) error {
 	if err := ref(c.col); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
+		return fmt.Errorf("tenant: column: %w", err)
 	}
 	switch v := c.v.(type) {
 	case nil:
-		return "", fmt.Errorf("tenant: %s %s nil: compare to nil with Null or NotNull", c.col, c.op)
+		return fmt.Errorf("tenant: %s %s nil: compare to nil with Null or NotNull", c.col, c.op)
 	case Ref:
 		if err := ref(string(v)); err != nil {
-			return "", fmt.Errorf("tenant: column: %w", err)
+			return fmt.Errorf("tenant: column: %w", err)
 		}
-		return b.st.col(c.col) + " " + c.op + " " + b.st.col(string(v)), nil
+		b.st.writeCol(dst, c.col)
+		dst.WriteByte(' ')
+		dst.WriteString(c.op)
+		dst.WriteByte(' ')
+		b.st.writeCol(dst, string(v))
+		return nil
 	}
-	return b.st.col(c.col) + " " + c.op + " " + b.bind(c.v), nil
+	b.st.writeCol(dst, c.col)
+	dst.WriteByte(' ')
+	dst.WriteString(c.op)
+	dst.WriteByte(' ')
+	b.writeBind(dst, c.v)
+	return nil
 }
 
 // Eq is col = v. v is a value, or a [Ref] to another column.
@@ -145,28 +195,35 @@ type in struct {
 	vs  []any
 }
 
-func (c in) sql(b *build) (string, error) {
+func (c in) writeSQL(dst *strings.Builder, b *build) error {
 	if err := ref(c.col); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
+		return fmt.Errorf("tenant: column: %w", err)
 	}
 	if len(c.vs) == 0 {
 		if c.not {
-			return "1=1", nil
+			dst.WriteString("1=1")
+		} else {
+			dst.WriteString("1=0")
 		}
-		return "1=0", nil
+		return nil
 	}
-	marks := make([]string, len(c.vs))
+	b.st.writeCol(dst, c.col)
+	if c.not {
+		dst.WriteString(" NOT IN (")
+	} else {
+		dst.WriteString(" IN (")
+	}
 	for i, v := range c.vs {
 		if v == nil {
-			return "", fmt.Errorf("tenant: %s IN (… nil …): nil is not a value", c.col)
+			return fmt.Errorf("tenant: %s IN (… nil …): nil is not a value", c.col)
 		}
-		marks[i] = b.bind(v)
+		if i > 0 {
+			dst.WriteString(", ")
+		}
+		b.writeBind(dst, v)
 	}
-	op := " IN ("
-	if c.not {
-		op = " NOT IN ("
-	}
-	return b.st.col(c.col) + op + strings.Join(marks, ", ") + ")", nil
+	dst.WriteByte(')')
+	return nil
 }
 
 // In is col IN (vs…); with no values it holds for no row.
@@ -185,11 +242,17 @@ func anys[V any](vs []V) []any {
 
 type like struct{ col, pattern string }
 
-func (c like) sql(b *build) (string, error) {
+func (c like) writeSQL(dst *strings.Builder, b *build) error {
 	if err := ref(c.col); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
+		return fmt.Errorf("tenant: column: %w", err)
 	}
-	return b.st.col(c.col) + " " + b.st.dialect.Like() + " " + b.bind(c.pattern) + ` ESCAPE '\'`, nil
+	b.st.writeCol(dst, c.col)
+	dst.WriteByte(' ')
+	dst.WriteString(b.st.dialect.Like())
+	dst.WriteByte(' ')
+	b.writeBind(dst, c.pattern)
+	dst.WriteString(` ESCAPE '\'`)
+	return nil
 }
 
 // Like matches col against pattern without regard to case, on both backends.
@@ -198,7 +261,7 @@ func Like(col, pattern string) Cond { return like{col, pattern} }
 
 // Escape makes s match only itself inside a [Like] pattern.
 func Escape(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+	return likeEscaper.Replace(s)
 }
 
 type null struct {
@@ -206,14 +269,17 @@ type null struct {
 	not bool
 }
 
-func (c null) sql(b *build) (string, error) {
+func (c null) writeSQL(dst *strings.Builder, b *build) error {
 	if err := ref(c.col); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
+		return fmt.Errorf("tenant: column: %w", err)
 	}
+	b.st.writeCol(dst, c.col)
 	if c.not {
-		return b.st.col(c.col) + " IS NOT NULL", nil
+		dst.WriteString(" IS NOT NULL")
+	} else {
+		dst.WriteString(" IS NULL")
 	}
-	return b.st.col(c.col) + " IS NULL", nil
+	return nil
 }
 
 // Null is col IS NULL.
@@ -227,22 +293,26 @@ type junction struct {
 	cs []Cond
 }
 
-func (c junction) sql(b *build) (string, error) {
+func (c junction) writeSQL(dst *strings.Builder, b *build) error {
 	if len(c.cs) == 0 {
-		return "", fmt.Errorf("tenant: %s of nothing", c.op)
+		return fmt.Errorf("tenant: %s of nothing", c.op)
 	}
-	parts := make([]string, len(c.cs))
 	for i, x := range c.cs {
 		if x == nil {
-			return "", fmt.Errorf("tenant: nil condition in %s", c.op)
+			return fmt.Errorf("tenant: nil condition in %s", c.op)
 		}
-		s, err := x.sql(b)
-		if err != nil {
-			return "", err
+		if i > 0 {
+			dst.WriteByte(' ')
+			dst.WriteString(c.op)
+			dst.WriteByte(' ')
 		}
-		parts[i] = "(" + s + ")"
+		dst.WriteByte('(')
+		if err := x.writeSQL(dst, b); err != nil {
+			return err
+		}
+		dst.WriteByte(')')
 	}
-	return strings.Join(parts, " "+c.op+" "), nil
+	return nil
 }
 
 // And holds when every c holds.
@@ -253,15 +323,16 @@ func Or(cs ...Cond) Cond { return junction{"OR", cs} }
 
 type not struct{ c Cond }
 
-func (c not) sql(b *build) (string, error) {
+func (c not) writeSQL(dst *strings.Builder, b *build) error {
 	if c.c == nil {
-		return "", errors.New("tenant: Not(nil)")
+		return errors.New("tenant: Not(nil)")
 	}
-	s, err := c.c.sql(b)
-	if err != nil {
-		return "", err
+	dst.WriteString("NOT (")
+	if err := c.c.writeSQL(dst, b); err != nil {
+		return err
 	}
-	return "NOT (" + s + ")", nil
+	dst.WriteByte(')')
+	return nil
 }
 
 // Not holds when c does not.
@@ -269,7 +340,10 @@ func Not(c Cond) Cond { return not{c} }
 
 type always struct{}
 
-func (always) sql(*build) (string, error) { return "1=1", nil }
+func (always) writeSQL(dst *strings.Builder, _ *build) error {
+	dst.WriteString("1=1")
+	return nil
+}
 
 // Always holds for every row. An update or delete needs a condition, so one
 // meant for every row of the org says so with this.
@@ -280,32 +354,48 @@ type sub struct {
 	where         Cond
 }
 
-func (c sub) sql(b *build) (string, error) {
+func (c sub) writeSQL(dst *strings.Builder, b *build) error {
 	src, err := b.st.parseSource(c.from)
 	if err != nil {
-		return "", err
-	}
-	w := ""
-	if c.where != nil {
-		if w, err = c.where.sql(b); err != nil {
-			return "", err
-		}
-	}
-	cond := and(w, b.scoped(src.alias))
-	body := " FROM " + b.st.from(src)
-	if cond != "" {
-		body += " WHERE " + cond
+		return err
 	}
 	if c.col == "" {
-		return "EXISTS (SELECT 1" + body + ")", nil
+		dst.WriteString("EXISTS (SELECT 1 FROM ")
+	} else {
+		if err := ref(c.col); err != nil {
+			return fmt.Errorf("tenant: column: %w", err)
+		}
+		if err := ref(c.of); err != nil {
+			return fmt.Errorf("tenant: column: %w", err)
+		}
+		b.st.writeCol(dst, c.col)
+		dst.WriteString(" IN (SELECT ")
+		b.st.writeCol(dst, c.of)
+		dst.WriteString(" FROM ")
 	}
-	if err := ref(c.col); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
+	b.st.writeFrom(dst, src)
+	if c.where != nil || b.org != "" {
+		dst.WriteString(" WHERE ")
+		wrote := false
+		if c.where != nil {
+			dst.WriteByte('(')
+			if err := c.where.writeSQL(dst, b); err != nil {
+				return err
+			}
+			dst.WriteByte(')')
+			wrote = true
+		}
+		if b.org != "" {
+			if wrote {
+				dst.WriteString(" AND ")
+			}
+			dst.WriteByte('(')
+			b.writeScoped(dst, src.alias)
+			dst.WriteByte(')')
+		}
 	}
-	if err := ref(c.of); err != nil {
-		return "", fmt.Errorf("tenant: column: %w", err)
-	}
-	return b.st.col(c.col) + " IN (SELECT " + b.st.col(c.of) + body + ")", nil
+	dst.WriteByte(')')
+	return nil
 }
 
 // InSelect is col IN (SELECT of FROM from WHERE where). The subquery reads

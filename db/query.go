@@ -1,10 +1,11 @@
 package db
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf8"
 )
 
 var idCounter atomic.Uint64
@@ -77,21 +78,50 @@ func ToJSONFieldName(field string) string {
 	if field == "" {
 		return field
 	}
-	parts := strings.Split(field, ".")
-	for i, p := range parts {
-		parts[i] = LowercaseFirst(jsonPathSegment(p))
-	}
-	return strings.Join(parts, ".")
-}
 
-// jsonPathSegment keeps only what an identifier may hold. Everything else —
-// quotes, parentheses, whitespace, comment markers — is dropped rather than
-// escaped, so there is no escaping to get wrong and no dialect to be right about.
-func jsonPathSegment(s string) string {
+	// Fast path: check if field is already clean ASCII with lowercase segment starts (0 allocs).
+	clean := true
+	segStart := true
+	for i := 0; i < len(field); i++ {
+		c := field[i]
+		if c == '.' {
+			segStart = true
+			continue
+		}
+		if c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') {
+			segStart = false
+			continue
+		}
+		if c >= 'A' && c <= 'Z' && !segStart {
+			continue
+		}
+		clean = false
+		break
+	}
+	if clean {
+		return field
+	}
+
 	var b strings.Builder
-	for _, r := range s {
-		if r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			b.WriteRune(r)
+	b.Grow(len(field))
+	segStart = true
+	for i := 0; i < len(field); i++ {
+		c := field[i]
+		if c == '.' {
+			b.WriteByte('.')
+			segStart = true
+			continue
+		}
+		if c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') {
+			b.WriteByte(c)
+			segStart = false
+		} else if c >= 'A' && c <= 'Z' {
+			if segStart {
+				b.WriteByte(c + ('a' - 'A'))
+				segStart = false
+			} else {
+				b.WriteByte(c)
+			}
 		}
 	}
 	return b.String()
@@ -102,9 +132,23 @@ func LowercaseFirst(s string) string {
 	if s == "" {
 		return s
 	}
-	runes := []rune(s)
-	runes[0] = unicode.ToLower(runes[0])
-	return string(runes)
+	c := s[0]
+	if c < 0x80 {
+		if c >= 'A' && c <= 'Z' {
+			var b strings.Builder
+			b.Grow(len(s))
+			b.WriteByte(c + ('a' - 'A'))
+			b.WriteString(s[1:])
+			return b.String()
+		}
+		return s
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	lr := unicode.ToLower(r)
+	if lr == r {
+		return s
+	}
+	return string(lr) + s[size:]
 }
 
 // newStringID allocates the string ID of a key the store assigns itself: the
@@ -120,8 +164,16 @@ func LowercaseFirst(s string) string {
 // (uuid.NewString), not this. Callers that need a store-assigned key should go
 // through NewIncompleteKey or AllocateIDs.
 func newStringID() string {
-	seq := idCounter.Add(1)
-	return fmt.Sprintf("%d%04d", timeNow().UnixNano(), seq%10000)
+	seq := idCounter.Add(1) % 10000
+	var buf [32]byte
+	b := strconv.AppendInt(buf[:0], timeNow().UnixNano(), 10)
+	b = append(b,
+		byte('0'+seq/1000),
+		byte('0'+(seq/100)%10),
+		byte('0'+(seq/10)%10),
+		byte('0'+seq%10),
+	)
+	return string(b)
 }
 
 // DecodeCursor parses a cursor string.
