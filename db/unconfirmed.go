@@ -32,7 +32,7 @@ func (u unsent) Unwrap() error { return u.err }
 // when dial is nil, as unsent.
 func dialer(dial func(ctx context.Context, network, addr string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	if dial == nil {
-		// zap-proto.io/http's own dial limit.
+		// Default ZAP dial timeout.
 		dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {

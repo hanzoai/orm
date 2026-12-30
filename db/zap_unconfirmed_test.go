@@ -4,18 +4,18 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/valyala/fasthttp"
-	zaphttp "zap-proto.io/http"
 )
 
 type sqlStater interface{ SQLState() string }
 
+type zapTestAct func(path string, body []byte, tl *trackedListener, stop <-chan struct{}) (uint32, []byte)
+
 // server is a hanzo/sql stand-in whose answer to each statement is act's.
-func server(t *testing.T, act func(path string, c *fasthttp.RequestCtx, tl *trackedListener, stop <-chan struct{})) (*ZapDB, *trackedListener) {
+func server(t *testing.T, act zapTestAct) (*ZapDB, *trackedListener) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -23,19 +23,43 @@ func server(t *testing.T, act func(path string, c *fasthttp.RequestCtx, tl *trac
 	}
 	tl := &trackedListener{Listener: ln}
 	stop := make(chan struct{})
-	srv := &zaphttp.Server{Handler: func(c *fasthttp.RequestCtx) { act(string(c.Path()), c, tl, stop) }}
-	go func() { _ = srv.Serve(tl) }()
+	go func() {
+		for {
+			c, aerr := tl.Accept()
+			if aerr != nil {
+				return
+			}
+			go serveNativeZAPConn(c, func(opID string, payload []byte) (uint32, []byte, [][]byte) {
+				_, path, ok := strings.Cut(opID, " ")
+				if !ok {
+					path = opID
+				}
+				status, resp := act(path, payload, tl, stop)
+				if status == 0 {
+					status = http.StatusOK
+				}
+				return status, resp, nil
+			})
+		}
+	}()
 	t.Cleanup(func() { close(stop); _ = ln.Close() })
 	z, err := NewZapDB(&ZapConfig{Addr: ln.Addr().String(), Backend: ZapSQL, QueryTimeout: 300 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = z.Close() })
 	return z, tl
 }
 
-func silence(_ string, _ *fasthttp.RequestCtx, _ *trackedListener, stop <-chan struct{}) { <-stop }
+func silence(_ string, _ []byte, _ *trackedListener, stop <-chan struct{}) (uint32, []byte) {
+	<-stop
+	return 0, nil
+}
 
-func drop(_ string, _ *fasthttp.RequestCtx, tl *trackedListener, _ <-chan struct{}) { tl.dropAll() }
+func drop(_ string, _ []byte, tl *trackedListener, _ <-chan struct{}) (uint32, []byte) {
+	tl.dropAll()
+	return 0, nil
+}
 
 func writesOf(z *ZapDB) map[string]func() error {
 	ctx := context.Background()
@@ -61,7 +85,7 @@ func unknown(t *testing.T, name string, err error, want bool) {
 }
 
 func TestZapAWriteSentAndNotAnsweredIsUnconfirmed(t *testing.T) {
-	for how, act := range map[string]func(string, *fasthttp.RequestCtx, *trackedListener, <-chan struct{}){"silent": silence, "dropped": drop} {
+	for how, act := range map[string]zapTestAct{"silent": silence, "dropped": drop} {
 		z, _ := server(t, act)
 		for name, write := range writesOf(z) {
 			unknown(t, how+" "+name, write(), true)
@@ -101,16 +125,17 @@ func TestZapAWriteThatWasNeverSentIsNotUnconfirmed(t *testing.T) {
 // The first send ends without a reply and the second finds no server: the first
 // may have been applied.
 func TestZapALostFirstSendIsUnconfirmed(t *testing.T) {
-	z, _ := server(t, func(_ string, _ *fasthttp.RequestCtx, tl *trackedListener, _ <-chan struct{}) {
+	z, _ := server(t, func(_ string, _ []byte, tl *trackedListener, _ <-chan struct{}) (uint32, []byte) {
 		_ = tl.Close()
 		tl.dropAll()
+		return 0, nil
 	})
 	unknown(t, "put", writesOf(z)["put"](), true)
 }
 
 func TestZapWhatTheServerAnswers(t *testing.T) {
 	for _, c := range []struct {
-		status  int
+		status  uint32
 		body    string
 		unknown bool
 	}{
@@ -120,9 +145,8 @@ func TestZapWhatTheServerAnswers(t *testing.T) {
 		{400, `{"error":"x","sqlstate":"23505"}`, false},
 		{400, `{"error":"x"}`, false},
 	} {
-		z, _ := server(t, func(_ string, ctx *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
-			ctx.SetStatusCode(c.status)
-			ctx.SetBodyString(c.body)
+		z, _ := server(t, func(_ string, _ []byte, _ *trackedListener, _ <-chan struct{}) (uint32, []byte) {
+			return c.status, []byte(c.body)
 		})
 		for name, write := range writesOf(z) {
 			err := write()
@@ -140,20 +164,18 @@ func TestZapWhatTheServerAnswers(t *testing.T) {
 func TestZapInATransactionOnlyTheCommitIsUnconfirmed(t *testing.T) {
 	for _, c := range []struct {
 		at      string
-		act     func(string, *fasthttp.RequestCtx, *trackedListener, <-chan struct{})
+		act     zapTestAct
 		unknown bool
 	}{
 		{"/commit", silence, true},
 		{"/commit", drop, true},
 		{"/exec", silence, false},
 	} {
-		z, _ := server(t, func(path string, ctx *fasthttp.RequestCtx, tl *trackedListener, stop <-chan struct{}) {
+		z, _ := server(t, func(path string, body []byte, tl *trackedListener, stop <-chan struct{}) (uint32, []byte) {
 			if path == c.at {
-				c.act(path, ctx, tl, stop)
-				return
+				return c.act(path, body, tl, stop)
 			}
-			ctx.SetStatusCode(200)
-			ctx.SetBodyString(`[]`)
+			return http.StatusOK, []byte(`[]`)
 		})
 		err := z.RunInTransaction(context.Background(), func(tx Transaction) error {
 			_, err := tx.Put(z.NewKey("k", "k1", 0, nil), map[string]any{"name": "one"})
@@ -166,11 +188,10 @@ func TestZapInATransactionOnlyTheCommitIsUnconfirmed(t *testing.T) {
 // With a Report the database's words and addresses go there and nowhere else,
 // and the error still says what kind it is.
 func TestZapReportKeepsTheDatabaseTextOutOfTheError(t *testing.T) {
-	for how, act := range map[string]func(string, *fasthttp.RequestCtx, *trackedListener, <-chan struct{}){
+	for how, act := range map[string]zapTestAct{
 		"silent": silence, "dropped": drop,
-		"refused": func(_ string, c *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
-			c.SetStatusCode(500)
-			c.SetBodyString(`{"error":"relation secret_table","sqlstate":"08007"}`)
+		"refused": func(_ string, _ []byte, _ *trackedListener, _ <-chan struct{}) (uint32, []byte) {
+			return 500, []byte(`{"error":"relation secret_table","sqlstate":"08007"}`)
 		},
 	} {
 		z, _ := server(t, act)
@@ -202,9 +223,8 @@ func TestZapReportOfADatastoreErrorIsItsCode(t *testing.T) {
 		`{"error":"Code: 62. DB::Exception: Syntax error near 'secret-value'"}`,
 		`{"error":"near 'secret-value'","code":62}`,
 	} {
-		z, _ := server(t, func(_ string, c *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
-			c.SetStatusCode(400)
-			c.SetBodyString(body)
+		z, _ := server(t, func(_ string, _ []byte, _ *trackedListener, _ <-chan struct{}) (uint32, []byte) {
+			return 400, []byte(body)
 		})
 		z.cfg.Backend = ZapDatastore
 		var reported []string
@@ -218,13 +238,12 @@ func TestZapReportOfADatastoreErrorIsItsCode(t *testing.T) {
 
 // A connection lost inside a transaction is reported once.
 func TestZapALostTransactionIsReportedOnce(t *testing.T) {
-	z, _ := server(t, func(path string, c *fasthttp.RequestCtx, tl *trackedListener, _ <-chan struct{}) {
+	z, _ := server(t, func(path string, _ []byte, tl *trackedListener, _ <-chan struct{}) (uint32, []byte) {
 		if path == "/exec" {
 			tl.dropAll()
-			return
+			return 0, nil
 		}
-		c.SetStatusCode(200)
-		c.SetBodyString(`[]`)
+		return http.StatusOK, []byte(`[]`)
 	})
 	reports := 0
 	z.cfg.Report = func(error) { reports++ }

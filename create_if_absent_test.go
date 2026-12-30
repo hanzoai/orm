@@ -207,8 +207,7 @@ func TestCreateIfAbsent_TxAdapter(t *testing.T) {
 
 // TestCreateIfAbsent_ZapSQLLive is the live integration test for the ZAP SQL
 // backend's conditional insert. It is SKIPPED unless ORM_ZAP_SQL_ADDR points at a
-// running hanzo/sql zap-proto/http listener, because the hanzo ZAP backends do
-// not yet expose one (see LLM.md).
+// running hanzo/sql native 0x82/0x83 ZAP listener.
 //
 // FLAG: the ZAP SQL / KV / document CreateIfAbsent paths are wire-complete but
 // this is the only test that exercises them against a real backend. Run it in

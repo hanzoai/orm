@@ -3,12 +3,11 @@ package db
 import (
 	"context"
 	"net"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/valyala/fasthttp"
-	zaphttp "zap-proto.io/http"
 )
 
 // quietServer answers the statements for which silent says no, and accepts and
@@ -21,14 +20,24 @@ func quietServer(t *testing.T, silent func(n int32, path string) bool) string {
 	}
 	release := make(chan struct{})
 	var seen atomic.Int32
-	srv := &zaphttp.Server{Handler: func(c *fasthttp.RequestCtx) {
-		if silent(seen.Add(1), string(c.Path())) {
-			<-release
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go serveNativeZAPConn(c, func(opID string, _ []byte) (uint32, []byte, [][]byte) {
+				_, path, ok := strings.Cut(opID, " ")
+				if !ok {
+					path = opID
+				}
+				if silent(seen.Add(1), path) {
+					<-release
+				}
+				return http.StatusOK, []byte(`[{"id":"k1","data":{"name":"one"}}]`), nil
+			})
 		}
-		c.SetStatusCode(200)
-		c.SetBodyString(`[{"id":"k1","data":{"name":"one"}}]`)
-	}}
-	go func() { _ = srv.Serve(ln) }()
+	}()
 	t.Cleanup(func() { close(release); _ = ln.Close() })
 	return ln.Addr().String()
 }
@@ -51,6 +60,7 @@ func TestZapReadTimeoutBoundsReadsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = z.Close() })
 	ctx := context.Background()
 	key := z.NewKey("k", "k1", 0, nil)
 	var got map[string]any
@@ -88,6 +98,7 @@ func TestZapReadTimeoutLeavesTheNextReadClean(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = z.Close() })
 	ctx := context.Background()
 	var got map[string]any
 	get := func() error { return z.Get(ctx, z.NewKey("k", "k1", 0, nil), &got) }
@@ -112,23 +123,30 @@ func TestZapALateAnswerReachesNoOtherRead(t *testing.T) {
 	tl := &trackedListener{Listener: ln}
 	var seen atomic.Int32
 	answered := make(chan struct{})
-	srv := &zaphttp.Server{Handler: func(c *fasthttp.RequestCtx) {
-		name := "own"
-		if seen.Add(1) == 1 {
-			name = "late"
-			time.Sleep(6 * time.Second)
-			defer close(answered)
+	go func() {
+		for {
+			c, aerr := tl.Accept()
+			if aerr != nil {
+				return
+			}
+			go serveNativeZAPConn(c, func(_ string, _ []byte) (uint32, []byte, [][]byte) {
+				name := "own"
+				if seen.Add(1) == 1 {
+					name = "late"
+					time.Sleep(6 * time.Second)
+					defer close(answered)
+				}
+				return http.StatusOK, []byte(`[{"id":"k1","data":{"name":"` + name + `"}}]`), nil
+			})
 		}
-		c.SetStatusCode(200)
-		c.SetBodyString(`[{"id":"k1","data":{"name":"` + name + `"}}]`)
-	}}
-	go func() { _ = srv.Serve(tl) }()
+	}()
 	t.Cleanup(func() { _ = ln.Close() })
 
 	z, err := NewZapDB(&ZapConfig{Addr: ln.Addr().String(), Backend: ZapSQL, ReadTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = z.Close() })
 	var got map[string]any
 	get := func() error { return z.Get(context.Background(), z.NewKey("k", "k1", 0, nil), &got) }
 	if d := took(t, get); d < 5*time.Second || d >= 6*time.Second {

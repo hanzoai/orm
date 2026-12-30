@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
-
-	zaphttp "zap-proto.io/http"
 )
 
 // zap_tx.go is what makes hanzo/sql a store several processes can share: a
@@ -57,13 +55,13 @@ func (z *ZapDB) sqlRunInTransaction(ctx context.Context, fn func(tx Transaction)
 
 // sqlTransaction is one attempt.
 func (z *ZapDB) sqlTransaction(ctx context.Context, fn func(tx Transaction) error) error {
-	t := zaphttp.Dial("tcp", z.cfg.Addr)
-	if z.dialCtx != nil {
-		t.SetDialContext(z.dialCtx)
+	var t *zapTransport
+	if z.transport != nil {
+		t = z.transport.newPinned(z.cfg.QueryTimeout)
+	} else {
+		t = newZapTransportWithDialer("tcp", z.cfg.Addr, z.dialCtx, z.cfg.QueryTimeout, true)
 	}
-	t.SetReadTimeout(z.cfg.QueryTimeout)
-	t.SetMaxIdleConns(1)
-	defer t.CloseIdleConnections()
+	defer t.Close()
 	tx := &ZapDB{transport: t, dialCtx: z.dialCtx, cfg: z.cfg, tenantID: z.tenantID, inTx: true, indexed: z.indexed}
 
 	if err := tx.control(ctx, "begin", map[string]any{"isolation": "serializable"}); err != nil {

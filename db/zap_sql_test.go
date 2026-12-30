@@ -2,13 +2,22 @@ package db
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"math/big"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	zaphttp "zap-proto.io/http"
+	zaplib "lux.network/zap"
 )
 
 // hanzo/sql runs these statements itself, so they have to be PostgreSQL. The
@@ -133,7 +142,8 @@ func TestZapClosedIsAFault(t *testing.T) {
 // A transaction whose connection is lost before /commit wrote nothing, so it is
 // retried; a loss during /commit may have committed, so it is not.
 func TestZapLostTransactionConnection(t *testing.T) {
-	tx := &ZapDB{transport: zaphttp.Dial("tcp", "127.0.0.1:1"), cfg: ZapConfig{Addr: "127.0.0.1:1", Backend: ZapSQL, QueryTimeout: time.Second}, inTx: true}
+	tr := newZapTransportWithDialer("tcp", "127.0.0.1:1", dialer(nil), time.Second, true)
+	tx := &ZapDB{transport: tr, cfg: ZapConfig{Addr: "127.0.0.1:1", Backend: ZapSQL, QueryTimeout: time.Second}, inTx: true}
 	_, _, err := tx.call(context.Background(), "/query", []byte("{}"))
 	if !errors.Is(err, ErrSerializationFailure) {
 		t.Fatalf("lost before commit: %v, want a retryable failure", err)
@@ -168,5 +178,183 @@ func TestZapLastIndexedEqualityDrives(t *testing.T) {
 	}
 	if len(args) != 3 {
 		t.Fatalf("args %v", args)
+	}
+}
+
+// TestZapRejectsLegacyZapHTTPSchemes proves legacy ZAP-HTTP/1.0 schemes fail closed.
+func TestZapRejectsLegacyZapHTTPSchemes(t *testing.T) {
+	for _, addr := range []string{
+		"zap-http://sql.hanzo.svc:9651",
+		"zap-https://sql.hanzo.svc:9651",
+		"zap+http://127.0.0.1:9651",
+		"zap+https://127.0.0.1:9651",
+		"zaphttp://127.0.0.1:9651",
+		"zaphttps://127.0.0.1:9651",
+	} {
+		_, err := NewZapDB(&ZapConfig{Addr: addr, Backend: ZapSQL})
+		if !errors.Is(err, ErrZapHTTPForbidden) {
+			t.Errorf("NewZapDB(%q) err = %v, want ErrZapHTTPForbidden", addr, err)
+		}
+	}
+}
+
+// TestZapPurePQTLSUnconditionalP256Ban verifies unconditional rejection of P-256,
+// classical/hybrid curves, classical certificates, TLS < 1.3, and legacy ALPN.
+func TestZapPurePQTLSUnconditionalP256Ban(t *testing.T) {
+	for _, curve := range []tls.CurveID{
+		tls.CurveP256,
+		tls.CurveP384,
+		tls.CurveP521,
+		tls.X25519,
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.SecP384r1MLKEM1024,
+	} {
+		if _, err := PurePQTLSConfig(&tls.Config{CurvePreferences: []tls.CurveID{curve}}); !errors.Is(err, ErrPurePQRequired) {
+			t.Errorf("PurePQTLSConfig(curve=%v) err = %v, want ErrPurePQRequired", curve, err)
+		}
+	}
+
+	if _, err := PurePQTLSConfig(&tls.Config{NextProtos: []string{"h2"}}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("PurePQTLSConfig(non-empty NextProtos) err = %v, want ErrPurePQRequired", err)
+	}
+
+	if _, err := PurePQTLSConfig(&tls.Config{MaxVersion: tls.VersionTLS12}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("PurePQTLSConfig(TLS 1.2) err = %v, want ErrPurePQRequired", err)
+	}
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	p256Tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "p256"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	p256DER, err := x509.CreateCertificate(rand.Reader, p256Tmpl, p256Tmpl, p256Key.Public(), p256Key)
+	if err != nil {
+		t.Fatalf("CreateCertificate(P256): %v", err)
+	}
+	p256Cert, err := x509.ParseCertificate(p256DER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(P256): %v", err)
+	}
+	if IsPQCert(p256Cert) {
+		t.Fatal("IsPQCert returned true for ECDSA P-256 cert")
+	}
+
+	mlKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	mlTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "mldsa65"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	mlDER, err := x509.CreateCertificate(rand.Reader, mlTmpl, mlTmpl, mlKey.Public(), mlKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(MLDSA65): %v", err)
+	}
+	mlCert, err := x509.ParseCertificate(mlDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(MLDSA65): %v", err)
+	}
+	if !IsPQCert(mlCert) {
+		t.Fatal("IsPQCert returned false for ML-DSA-65 cert")
+	}
+
+	if err := VerifyPurePQTLSState(&tls.ConnectionState{
+		Version:          tls.VersionTLS13,
+		CurveID:          tls.CurveP256,
+		PeerCertificates: []*x509.Certificate{mlCert},
+	}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("VerifyPurePQTLSState(CurveP256) err = %v, want ErrPurePQRequired", err)
+	}
+
+	if err := VerifyPurePQTLSState(&tls.ConnectionState{
+		Version:            tls.VersionTLS13,
+		CurveID:            tls.MLKEM1024,
+		NegotiatedProtocol: "h2",
+		PeerCertificates:   []*x509.Certificate{mlCert},
+	}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("VerifyPurePQTLSState(non-empty ALPN) err = %v, want ErrPurePQRequired", err)
+	}
+
+	if err := VerifyPurePQTLSState(&tls.ConnectionState{
+		Version:          tls.VersionTLS13,
+		CurveID:          tls.MLKEM1024,
+		PeerCertificates: []*x509.Certificate{p256Cert},
+	}); !errors.Is(err, ErrPurePQRequired) {
+		t.Fatalf("VerifyPurePQTLSState(P256 peer cert) err = %v, want ErrPurePQRequired", err)
+	}
+
+	if err := VerifyPurePQTLSState(&tls.ConnectionState{
+		Version:          tls.VersionTLS13,
+		CurveID:          tls.MLKEM1024,
+		PeerCertificates: []*x509.Certificate{mlCert},
+	}); err != nil {
+		t.Fatalf("VerifyPurePQTLSState(MLKEM1024 + MLDSA65 + NextProtos nil) = %v, want nil", err)
+	}
+}
+
+// TestZapNativeWireCodec0x82_0x83_0x84 verifies exact 0x82/0x83/0x84 binary ZAP framing.
+func TestZapNativeWireCodec0x82_0x83_0x84(t *testing.T) {
+	reqRaw := EncodeNativeOpRequest("POST /query", []ZapHeaderPair{
+		{Key: "Host", Value: "sql.hanzo.svc:9651"},
+		{Key: "Content-Type", Value: "application/json"},
+	}, []byte(`{"sql":"SELECT 1"}`))
+	reqMsg, err := zaplib.Parse(reqRaw)
+	if err != nil {
+		t.Fatalf("Parse(OpRequest): %v", err)
+	}
+	if got := reqMsg.Flags() >> 8; got != ZapMsgOpRequest {
+		t.Fatalf("OpRequest opcode = 0x%02x, want 0x%02x", got, ZapMsgOpRequest)
+	}
+	opID, hdrs, payload, err := DecodeNativeOpRequest(reqRaw)
+	if err != nil {
+		t.Fatalf("DecodeNativeOpRequest: %v", err)
+	}
+	if opID != "POST /query" || len(hdrs) != 2 || string(payload) != `{"sql":"SELECT 1"}` {
+		t.Fatalf("decoded OpRequest = (%q, %+v, %q)", opID, hdrs, payload)
+	}
+
+	respRaw := EncodeNativeOpResponseWithFlags(http.StatusOK, ZapEdgeFlagStreaming, []ZapHeaderPair{
+		{Key: "Content-Type", Value: "application/json"},
+	}, []byte(`[{"id":"1"}]`))
+	respMsg, err := zaplib.Parse(respRaw)
+	if err != nil {
+		t.Fatalf("Parse(OpResponse): %v", err)
+	}
+	if got := respMsg.Flags() >> 8; got != ZapMsgOpResponse {
+		t.Fatalf("OpResponse opcode = 0x%02x, want 0x%02x", got, ZapMsgOpResponse)
+	}
+	status, flags, rhdrs, rpayload, err := DecodeNativeOpResponse(respRaw)
+	if err != nil {
+		t.Fatalf("DecodeNativeOpResponse: %v", err)
+	}
+	if status != http.StatusOK || flags != ZapEdgeFlagStreaming || len(rhdrs) != 1 || string(rpayload) != `[{"id":"1"}]` {
+		t.Fatalf("decoded OpResponse = (%d, %d, %+v, %q)", status, flags, rhdrs, rpayload)
+	}
+
+	sfRaw := EncodeNativeStreamFrame(7, ZapStreamFlagEnd, "stream-1", []byte("chunk"))
+	sfMsg, err := zaplib.Parse(sfRaw)
+	if err != nil {
+		t.Fatalf("Parse(StreamFrame): %v", err)
+	}
+	if got := sfMsg.Flags() >> 8; got != ZapMsgStreamFrame {
+		t.Fatalf("StreamFrame opcode = 0x%02x, want 0x%02x", got, ZapMsgStreamFrame)
+	}
+	sflags, sdata, err := DecodeNativeStreamFrame(sfRaw)
+	if err != nil {
+		t.Fatalf("DecodeNativeStreamFrame: %v", err)
+	}
+	if sflags != ZapStreamFlagEnd || string(sdata) != "chunk" {
+		t.Fatalf("decoded StreamFrame = (%d, %q)", sflags, sdata)
 	}
 }

@@ -1,72 +1,82 @@
 package orm
 
 import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
+	"math/big"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/valyala/fasthttp"
 	ormdb "hanzo.ai/orm/db"
-	zaphttp "zap-proto.io/http"
 )
 
-// kvStore is an in-memory Valkey stand-in that speaks the exact ZAP-KV wire
-// protocol the ORM's ZAP driver emits:
+// kvStore is an in-memory KV stand-in that speaks Pure Native Binary PQ ZAP
+// (0x82 OpRequest / 0x83 OpResponse over lux.network/zap + Strict Pure-PQ mTLS
+// 1.3 ML-KEM-1024 + ML-DSA-65, NextProtos nil):
 //
 //	POST /set  {"key","value"}          -> 200
 //	POST /get  {"key"}                  -> 200 + raw value bytes, or 404
 //	POST /cmd  {"cmd":"DEL","args":[…]} -> 200
 //
-// It is served by a real zaphttp.Server over a loopback TCP listener, so the
-// driver exercises the genuine ZAP binary transport (frame codec + framing +
-// socket) end to end — this is the in-process ZAP test harness, not a mock of
-// the driver.
+// Served over a real Pure-PQ mTLS 1.3 loopback TCP listener so the driver
+// exercises the full binary ZAP codec, framing, and Pure-PQ TLS 1.3 handshake
+// end to end.
 type kvStore struct {
 	mu   sync.Mutex
 	data map[string]string
 }
 
-func (s *kvStore) handle(ctx *fasthttp.RequestCtx) {
-	switch string(ctx.Path()) {
+func (s *kvStore) handle(opID string, payload []byte) (uint32, []byte) {
+	_, path, ok := strings.Cut(opID, " ")
+	if !ok {
+		path = opID
+	}
+	switch path {
 	case "/set":
 		var m struct {
 			Key   string `json:"key"`
 			Value string `json:"value"`
 		}
-		if err := json.Unmarshal(ctx.PostBody(), &m); err != nil {
-			ctx.SetStatusCode(fasthttp.StatusBadRequest)
-			return
+		if err := json.Unmarshal(payload, &m); err != nil {
+			return http.StatusBadRequest, nil
 		}
 		s.mu.Lock()
 		s.data[m.Key] = m.Value
 		s.mu.Unlock()
-		ctx.SetStatusCode(fasthttp.StatusOK)
+		return http.StatusOK, nil
 	case "/get":
 		var m struct {
 			Key string `json:"key"`
 		}
-		if err := json.Unmarshal(ctx.PostBody(), &m); err != nil {
-			ctx.SetStatusCode(fasthttp.StatusBadRequest)
-			return
+		if err := json.Unmarshal(payload, &m); err != nil {
+			return http.StatusBadRequest, nil
 		}
 		s.mu.Lock()
-		v, ok := s.data[m.Key]
+		v, found := s.data[m.Key]
 		s.mu.Unlock()
-		if !ok {
-			ctx.SetStatusCode(fasthttp.StatusNotFound)
-			return
+		if !found {
+			return http.StatusNotFound, nil
 		}
-		ctx.SetStatusCode(fasthttp.StatusOK)
-		ctx.SetBodyString(v)
+		return http.StatusOK, []byte(v)
 	case "/cmd":
 		var m struct {
 			Cmd  string   `json:"cmd"`
 			Args []string `json:"args"`
 		}
-		if err := json.Unmarshal(ctx.PostBody(), &m); err != nil {
-			ctx.SetStatusCode(fasthttp.StatusBadRequest)
-			return
+		if err := json.Unmarshal(payload, &m); err != nil {
+			return http.StatusBadRequest, nil
 		}
 		if m.Cmd == "DEL" {
 			s.mu.Lock()
@@ -75,33 +85,143 @@ func (s *kvStore) handle(ctx *fasthttp.RequestCtx) {
 			}
 			s.mu.Unlock()
 		}
-		ctx.SetStatusCode(fasthttp.StatusOK)
+		return http.StatusOK, nil
 	default:
-		ctx.SetStatusCode(fasthttp.StatusNotFound)
+		return http.StatusNotFound, nil
 	}
 }
 
-// startZapKVServer stands up the in-process ZAP-KV server on a loopback port
-// and returns its host:port.
-func startZapKVServer(t *testing.T) string {
+func genTestMLDSA65PKI(t *testing.T) (serverTLS, clientTLS *tls.Config) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(CA): %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "orm-zap-pure-pq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(CA): %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(CA): %v", err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	signLeaf := func(serial int64, cn string, extUsage x509.ExtKeyUsage) tls.Certificate {
+		leafKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("mldsa.GenerateKey(%s): %v", cn, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, leafKey.Public(), caKey)
+		if err != nil {
+			t.Fatalf("CreateCertificate(%s): %v", cn, err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("ParseCertificate(%s): %v", cn, err)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: leafKey, Leaf: leaf}
+	}
+
+	srvCfg, err := ormdb.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{signLeaf(2, "orm-zap-server", x509.ExtKeyUsageServerAuth)},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("PurePQTLSConfig(server): %v", err)
+	}
+	cliCfg, err := ormdb.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{signLeaf(3, "orm-zap-client", x509.ExtKeyUsageClientAuth)},
+		RootCAs:      caPool,
+		ServerName:   "localhost",
+	})
+	if err != nil {
+		t.Fatalf("PurePQTLSConfig(client): %v", err)
+	}
+	return srvCfg, cliCfg
+}
+
+// startZapKVServer stands up the in-process Pure Native Binary PQ ZAP KV server
+// on a loopback port and returns its zap+pq:// address and client mTLS config.
+func startZapKVServer(t *testing.T) (string, *tls.Config) {
+	t.Helper()
+	srvTLS, cliTLS := genTestMLDSA65PKI(t)
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	ln := tls.NewListener(rawLn, srvTLS)
 	store := &kvStore{data: map[string]string{}}
-	srv := &zaphttp.Server{Handler: store.handle}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() { srv.Close() })
-	return ln.Addr().String()
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if tc, ok := c.(*tls.Conn); ok {
+					if err := tc.Handshake(); err != nil {
+						return
+					}
+					st := tc.ConnectionState()
+					if err := ormdb.VerifyPurePQTLSState(&st); err != nil {
+						return
+					}
+				}
+				br := bufio.NewReader(c)
+				for {
+					raw, rerr := ormdb.ReadNativeZAPFrame(br)
+					if rerr != nil {
+						return
+					}
+					opID, _, payload, derr := ormdb.DecodeNativeOpRequest(raw)
+					if derr != nil {
+						return
+					}
+					status, body := store.handle(opID, payload)
+					respFrame := ormdb.EncodeNativeOpResponse(status, []ormdb.ZapHeaderPair{
+						{Key: "Content-Type", Value: "application/json"},
+					}, body)
+					if werr := ormdb.WriteNativeZAPFrame(c, respFrame); werr != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return "zap+pq://" + rawLn.Addr().String(), cliTLS
 }
 
-// newTestZapKV opens an orm.DB over the ZAP protocol against the in-process KV
-// server. Mirrors newTestSQLite so the ZAP path is proven with the same entity
-// and the same lifecycle as the SQLite path.
+// newTestZapKV opens an orm.DB over Pure Native Binary PQ ZAP against the
+// in-process KV server. Mirrors newTestSQLite so the ZAP path is proven with
+// the same entity and the same lifecycle as the SQLite path.
 func newTestZapKV(t *testing.T) DB {
 	t.Helper()
-	db, err := OpenKV(&ormdb.ZapConfig{Addr: startZapKVServer(t)})
+	addr, cliTLS := startZapKVServer(t)
+	db, err := OpenKV(&ormdb.ZapConfig{Addr: addr, TLSConfig: cliTLS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,11 +394,13 @@ func TestZapAdapterHooks(t *testing.T) {
 }
 
 // TestOpenZapGeneric proves the generic OpenZap entry point (not just the
-// OpenKV convenience wrapper) opens a working orm.DB over the ZAP path.
+// OpenKV convenience wrapper) opens a working orm.DB over Pure Native Binary PQ ZAP.
 func TestOpenZapGeneric(t *testing.T) {
+	addr, cliTLS := startZapKVServer(t)
 	db, err := OpenZap(&ormdb.ZapConfig{
-		Addr:    startZapKVServer(t),
-		Backend: ormdb.ZapKV,
+		Addr:      addr,
+		Backend:   ormdb.ZapKV,
+		TLSConfig: cliTLS,
 	})
 	if err != nil {
 		t.Fatal("OpenZap failed:", err)
@@ -299,5 +421,71 @@ func TestOpenZapGeneric(t *testing.T) {
 	}
 	if got.Name != "Zed" || got.Age != 40 {
 		t.Errorf("round-trip mismatch: got %+v", got)
+	}
+}
+
+// TestOpenZapRejectsLegacyZapHTTP proves legacy zap-http*:// schemes fail closed.
+func TestOpenZapRejectsLegacyZapHTTP(t *testing.T) {
+	for _, addr := range []string{
+		"zap-http://127.0.0.1:9651",
+		"zap-https://127.0.0.1:9651",
+		"zap+http://sql.hanzo.svc:9651",
+		"zap+https://sql.hanzo.svc:9651",
+		"zaphttp://127.0.0.1:9651",
+		"ZAP-HTTP://127.0.0.1:9651",
+	} {
+		_, err := OpenZap(&ormdb.ZapConfig{Addr: addr, Backend: ormdb.ZapSQL})
+		if !errors.Is(err, ormdb.ErrZapHTTPForbidden) {
+			t.Errorf("OpenZap(%q) err = %v, want ErrZapHTTPForbidden", addr, err)
+		}
+	}
+}
+
+// TestOpenZapRejectsP256AndALPN proves P-256 curves, classical P-256
+// certificates, and non-empty ALPN fail closed.
+func TestOpenZapRejectsP256AndALPN(t *testing.T) {
+	if _, err := OpenZap(&ormdb.ZapConfig{
+		Addr:    "zap+pq://127.0.0.1:9651",
+		Backend: ormdb.ZapSQL,
+		TLSConfig: &tls.Config{
+			CurvePreferences: []tls.CurveID{tls.CurveP256},
+		},
+	}); !errors.Is(err, ormdb.ErrPurePQRequired) {
+		t.Fatalf("P-256 CurvePreferences err = %v, want ErrPurePQRequired", err)
+	}
+
+	if _, err := OpenZap(&ormdb.ZapConfig{
+		Addr:    "zap+pq://127.0.0.1:9651",
+		Backend: ormdb.ZapSQL,
+		TLSConfig: &tls.Config{
+			NextProtos: []string{"h2"},
+		},
+	}); !errors.Is(err, ormdb.ErrPurePQRequired) {
+		t.Fatalf("non-empty ALPN err = %v, want ErrPurePQRequired", err)
+	}
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "p256-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, p256Key.Public(), p256Key)
+	if err != nil {
+		t.Fatalf("CreateCertificate(P256): %v", err)
+	}
+	if _, err := OpenZap(&ormdb.ZapConfig{
+		Addr:    "zap+pq://127.0.0.1:9651",
+		Backend: ormdb.ZapSQL,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: p256Key}},
+		},
+	}); !errors.Is(err, ormdb.ErrPurePQRequired) {
+		t.Fatalf("P-256 certificate err = %v, want ErrPurePQRequired", err)
 	}
 }

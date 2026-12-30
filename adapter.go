@@ -55,11 +55,12 @@ func OpenSQLite(cfg *ormdb.SQLiteDBConfig) (DB, error) {
 	return AdaptDB(sdb), nil
 }
 
-// OpenZap creates an orm.DB backed by the ZAP binary protocol.
+// OpenZap creates an orm.DB backed by Pure Native Binary PQ ZAP (0x82/0x83/0x84).
 // Connects directly to a ZAP-native backend (hanzo/sql, hanzo/kv,
-// hanzo/datastore, or hanzo/documentdb) over github.com/zap-proto/http —
-// the same ZAP-HTTP transport the gateway, ingress, and luxd use. No
-// sidecar needed. Mirrors OpenSQLite: construct the driver, adapt it.
+// hanzo/datastore, or hanzo/documentdb) over lux.network/zap with strict
+// Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA, NextProtos nil). Legacy
+// zap-http*:// schemes fail closed. No sidecar needed. Mirrors OpenSQLite:
+// construct the driver, adapt it.
 func OpenZap(cfg *ormdb.ZapConfig) (DB, error) {
 	zdb, err := ormdb.NewZapDB(cfg)
 	if err != nil {

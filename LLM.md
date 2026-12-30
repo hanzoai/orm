@@ -9,7 +9,7 @@ Generics-based ORM for Go, extracted from `hanzoai/commerce`. Replaces 112 model
 **Dependencies**: `hanzoai/sqlite` (the one SQLite driver — it registers both
 `sqlite` and `sqlite3` and picks its own backend by cgo; `db/sqlite.go` says why
 nothing here may name an engine directly), `hanzoai/xorm` (behind `relational/`),
-`kv-go/v9` (Valkey cache), `zap-proto/http` (ZAP transport), `hanzo-ds/go`
+`kv-go/v9` (Valkey cache), `lux.network/zap` (Pure Native Binary PQ ZAP transport), `hanzo-ds/go`
 (analytics warehouse — reached only by `datastore/`)
 
 ## Package Layout
@@ -302,12 +302,12 @@ got, err := orm.Get[User](db, user.Id())
 ```
 
 ### ZAP Binary Protocol Driver (Native — No Sidecar)
-- `db/zap.go` implements db.DB over the ZAP binary protocol using
-  `github.com/zap-proto/http` (ZAP-HTTP): a fasthttp-style request/response
-  exchange carried over ZAP length-prefixed frames encoded by the pure-Go
-  `zap-proto/go` runtime. Same transport the gateway, ingress, and luxd use —
-  one and only one internal transport. NO `luxfi/zap` Node / `luxfi/mdns`
-  dependency (that peer-discovery layer is gone), so the ORM stays pure-Go.
+- `db/zap.go` + `db/zap_transport.go` implement db.DB over Pure Native Zero-Copy
+  Binary PQ ZAP (`0x82` OpRequest / `0x83` OpResponse / `0x84` StreamFrame over
+  `lux.network/zap` + Strict Pure-PQ mTLS 1.3 `ML-KEM-1024` + `ML-DSA`,
+  `NextProtos: nil`, unconditional P-256 ban, fail-closed on `zap-http*://`).
+  Same transport the gateway, ingress, base, sql, and luxd use — one and only
+  one internal transport.
 - Connects directly to ZAP-native backends — no sidecar process needed.
   Routing is by address (each backend on its own port) + path (`/query`,
   `/get`, `/set`, `/find`, …); each op is a POST with a JSON body.
@@ -321,10 +321,10 @@ got, err := orm.Get[User](db, user.Id())
 - `OpenZap` mirrors `OpenSQLite`: `NewZapDB` → `AdaptDB` (one wrap path for
   every backend). Proven end to end by `zap_adapter_test.go`, which round-trips
   an entity (create → get → update → delete) over a real in-process
-  `zaphttp.Server` KV backend on a loopback socket.
-- Server-side status: `hanzo/sql`, `hanzo/kv`, `hanzo/datastore` do not yet
-  expose a `zap-proto/http` listener; when they do, the ORM client already
-  speaks the wire (path + JSON body).
+  in-process native `0x82`/`0x83` Pure-PQ mTLS 1.3 KV backend on loopback.
+- Server-side status: speaks Pure Native Binary PQ ZAP (`0x82`/`0x83`/`0x84`,
+  `POST <path>` + JSON payload) directly to `hanzo/sql` (`contrib/zap_fdw`),
+  `hanzo/kv`, and `hanzo/datastore`.
 - `adapter.go` convenience constructors:
   - `OpenZap(*ZapConfig)` — generic ZAP connection
   - `OpenDocumentDB(*ZapConfig)` — for "mongo-thinking" clients

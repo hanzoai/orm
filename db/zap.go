@@ -4,15 +4,14 @@
 // directly with ZAP-native backends (hanzo/sql, hanzo/kv, hanzo/datastore,
 // hanzo/documentdb). Each backend speaks ZAP natively — no sidecar needed.
 //
-// Transport is github.com/zap-proto/http: a fasthttp-style request/response
-// exchange carried over ZAP length-prefixed frames (encoded by the pure-Go
-// zap-proto/go runtime). This is the same ZAP-HTTP transport the gateway,
-// ingress, and luxd use — one and only one internal transport. The driver
-// speaks it as a client: each backend op is a POST to a path (/query,
-// /get, /set, /find, …) with a JSON body; the response carries a status and
-// a JSON body. Routing is by address (each backend on its own port; see
-// DefaultPorts) and by path — there is no peer-discovery layer, so the ORM
-// takes no mDNS dependency.
+// Transport is Pure Native Zero-Copy Binary PQ ZAP (0x82 OpRequest / 0x83
+// OpResponse / 0x84 StreamFrame over lux.network/zap + Strict Pure-PQ mTLS 1.3
+// ML-KEM-1024 + FIPS 204 ML-DSA, NextProtos nil). This is the one and only
+// internal transport across gateway, ingress, base, sql, and luxd. Each backend
+// op sends an 0x82 OpRequest with OpID "POST <path>" (/query, /exec, /get,
+// /set, /find, …) and a JSON payload; the server answers with 0x83 OpResponse
+// (and optional 0x84 StreamFrame chunks). Legacy ZAP-HTTP/1.0 schemes
+// (zap-http*://) and classical/P-256 TLS fail closed.
 package db
 
 import (
@@ -24,13 +23,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/valyala/fasthttp"
-	zaphttp "zap-proto.io/http"
 )
 
 // ZapBackend selects which ZAP-native backend to connect to.
@@ -110,9 +107,9 @@ type ZapConfig struct {
 // never an empty one.
 var errZapClosed = errors.New("db: zap: closed")
 
-// ZapDB implements db.DB over the ZAP-HTTP binary protocol.
+// ZapDB implements db.DB over Pure Native Binary PQ ZAP (0x82/0x83/0x84).
 type ZapDB struct {
-	transport *zaphttp.Transport
+	transport *zapTransport
 	dialCtx   func(ctx context.Context, network, addr string) (net.Conn, error)
 	cfg       ZapConfig
 	mu        sync.RWMutex
@@ -132,6 +129,9 @@ type ZapDB struct {
 // when the backend is momentarily unreachable — the first Get/Put surfaces a
 // clear dial error instead.
 func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
+	if cfg == nil {
+		return nil, errors.New("db: zap config required")
+	}
 	if cfg.Addr == "" {
 		port, ok := DefaultPorts[cfg.Backend]
 		if !ok {
@@ -153,19 +153,20 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 		cfg.QueryTimeout = 30 * time.Second
 	}
 
-	dialAddr, tlsCfg, err := resolveZapTLSConfig(cfg)
+	network, dialAddr, tlsCfg, err := resolveZapEndpoint(cfg)
 	if err != nil {
 		return nil, err
 	}
-	ztSvc, normAddr, isZT := ztServiceName(dialAddr, DefaultPorts[cfg.Backend])
-	if isZT {
-		dialAddr = normAddr
+	var ztSvc string
+	if network == "tcp" {
+		svc, normAddr, isZT := ztServiceName(dialAddr, DefaultPorts[cfg.Backend])
+		if isZT {
+			ztSvc = svc
+			dialAddr = normAddr
+		}
 	}
 	dialCtx := dialer(newZAPDialContext(tlsCfg, ztSvc))
-
-	t := zaphttp.Dial("tcp", dialAddr)
-	t.SetDialContext(dialCtx)
-	t.SetReadTimeout(cfg.QueryTimeout)
+	t := newZapTransportWithDialer(network, dialAddr, dialCtx, cfg.QueryTimeout, false)
 
 	cfgCopy := *cfg
 	cfgCopy.Addr = dialAddr
@@ -238,9 +239,9 @@ func connectionLost(err error) bool {
 		strings.Contains(msg, "broken pipe") || strings.Contains(msg, "use of closed network connection")
 }
 
-// call executes one ZAP-HTTP request/response exchange: POST path with a JSON
-// body, returning the response status and body. The transport owns framing
-// and the ZAP wire codec.
+// callOnce executes one Pure Native Binary PQ ZAP request/response exchange:
+// 0x82 OpRequest ("POST " + path) with a JSON payload, returning the 0x83
+// OpResponse status and payload (with optional 0x84 StreamFrame reassembly).
 func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
@@ -252,18 +253,8 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 		return 0, nil, errZapClosed
 	}
 
-	req := fasthttp.AcquireRequest()
-	resp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseRequest(req)
-	defer fasthttp.ReleaseResponse(resp)
-
-	req.Header.SetMethod(fasthttp.MethodPost)
-	req.SetRequestURI(path)
-	req.Header.SetHost(z.cfg.Addr)
-	req.Header.SetContentType("application/json")
-	req.SetBody(body)
-
-	if err := z.transport.DoContext(ctx, req, resp); err != nil {
+	status, out, err := z.transport.DoContext(ctx, path, body)
+	if err != nil {
 		if z.inTx && path != "/commit" && ctx.Err() == nil {
 			// The server rolls back a transaction whose connection is gone, so a
 			// transaction that lost it before /commit wrote nothing and may run
@@ -275,10 +266,7 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 		return 0, nil, fmt.Errorf("db: zap call %s: %w", path, err)
 	}
 
-	// The response body is owned by resp, which is released on return; copy it
-	// out so the caller keeps a stable slice.
-	out := append([]byte(nil), resp.Body()...)
-	return uint32(resp.StatusCode()), out, nil
+	return status, out, nil
 }
 
 // readTimeout is the limit of one read.
@@ -333,10 +321,9 @@ func (z *ZapDB) Put(ctx context.Context, key Key, src any) (Key, error) {
 // error reply returns an error rather than a guessed created value, so a caller
 // never mistakes an upsert or a transport failure for a first-writer win.
 //
-// Status: the hanzo ZAP backends do not yet expose a zap-proto/http listener
-// (see LLM.md), so these paths are wire-complete but exercised only by the
-// env-gated live integration test, not unit CI. The SQLite backend is the
-// fully-tested reference implementation of the identical contract.
+// Status: exercised against native Pure-PQ ZAP listeners (0x82/0x83) via the
+// env-gated live integration test; the SQLite backend is the fully-tested
+// reference implementation of the identical contract.
 func (z *ZapDB) CreateIfAbsent(ctx context.Context, key Key, src any) (bool, error) {
 	if key == nil || key.Incomplete() {
 		return false, ErrInvalidKey
@@ -450,7 +437,7 @@ func (z *ZapDB) Close() error {
 		return nil
 	}
 	z.closed = true
-	z.transport.CloseIdleConnections()
+	_ = z.transport.Close()
 	return nil
 }
 
@@ -677,9 +664,9 @@ func (z *ZapDB) docCreateIfAbsent(ctx context.Context, key Key, src any) (bool, 
 		return false, err
 	}
 	switch status {
-	case fasthttp.StatusOK:
+	case http.StatusOK:
 		return true, nil
-	case fasthttp.StatusConflict:
+	case http.StatusConflict:
 		// Duplicate _id — a document already holds the key.
 		return false, nil
 	default:
@@ -742,7 +729,7 @@ func (z *ZapDB) kvCreateIfAbsent(ctx context.Context, key Key, src any) (bool, e
 	if err != nil {
 		return false, err
 	}
-	if status != fasthttp.StatusOK {
+	if status != http.StatusOK {
 		return false, fmt.Errorf("db: zap kv create-if-absent: status %d", status)
 	}
 	switch strings.TrimSpace(string(resp)) {

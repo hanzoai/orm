@@ -2,11 +2,10 @@ package db
 
 import (
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/valyala/fasthttp"
 )
 
 // An index that is there and valid costs one read of the catalog and no DDL, one
@@ -14,16 +13,15 @@ import (
 func TestZapIndexReadsTheCatalogBeforeItWrites(t *testing.T) {
 	var ddl []string
 	var reads int
-	z, _ := server(t, func(path string, c *fasthttp.RequestCtx, _ *trackedListener, _ <-chan struct{}) {
+	z, _ := server(t, func(path string, body []byte, _ *trackedListener, _ <-chan struct{}) (uint32, []byte) {
 		var in struct{ SQL string }
-		_ = json.Unmarshal(c.PostBody(), &in)
+		_ = json.Unmarshal(body, &in)
 		if path == "/query" {
 			reads++
-			c.SetBodyString(`[{"name":"idx_users_email","valid":"true"},{"name":"idx_users_name","valid":"false"}]`)
-			return
+			return http.StatusOK, []byte(`[{"name":"idx_users_email","valid":"true"},{"name":"idx_users_name","valid":"false"}]`)
 		}
 		ddl = append(ddl, in.SQL)
-		c.SetBodyString(`{}`)
+		return http.StatusOK, []byte(`{}`)
 	})
 	for range 2 {
 		if err := z.Index("users", []string{"email", "name", "phone"}); err != nil {

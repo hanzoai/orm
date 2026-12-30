@@ -119,6 +119,11 @@ func newZAPDialContext(tlsCfg *tls.Config, ztSvc string) func(ctx context.Contex
 			_ = raw.Close()
 			return nil, err
 		}
+		st := tc.ConnectionState()
+		if err := VerifyPurePQTLSState(&st); err != nil {
+			_ = tc.Close()
+			return nil, err
+		}
 		return tc, nil
 	}
 }
