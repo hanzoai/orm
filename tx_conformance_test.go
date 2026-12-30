@@ -33,6 +33,50 @@ var txContract = []conformance{
 		}
 	}},
 
+	{"a lookup by id reads inside the transaction", func(t *testing.T, db DB) {
+		ctx := context.Background()
+		id := uniqueID("byid")
+		key := db.NewKey("conformtx", id, 0, nil)
+		see := func(tx DB, want bool) error {
+			q := tx.Query("conformtx").Limit(1)
+			var got conformDoc
+			_, byID, err := q.ById(id, &got)
+			if err != nil {
+				return err
+			}
+			_, idExists, err := q.IdExists(id)
+			if err != nil {
+				return err
+			}
+			keyExists, err := q.KeyExists(key)
+			if err != nil {
+				return err
+			}
+			if byID != want || idExists != want || keyExists != want {
+				return fmt.Errorf("ById, IdExists, KeyExists = %v, %v, %v; want %v", byID, idExists, keyExists, want)
+			}
+			return nil
+		}
+		err := db.RunInTransaction(ctx, func(tx DB) error {
+			if _, err := tx.Put(ctx, key, &conformDoc{Name: "mine"}); err != nil {
+				return err
+			}
+			if err := see(tx, true); err != nil {
+				return fmt.Errorf("after a put: %w", err)
+			}
+			if err := tx.Delete(ctx, key); err != nil {
+				return err
+			}
+			if err := see(tx, false); err != nil {
+				return fmt.Errorf("after a delete: %w", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}},
+
 	{"concurrent read-modify-writes lose no update", func(t *testing.T, db DB) {
 		ctx := context.Background()
 		key := db.NewKey("conformtx", uniqueID("counter"), 0, nil)

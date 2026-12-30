@@ -137,9 +137,14 @@ func (a *dbAdapter) Delete(ctx context.Context, key Key) error {
 	return a.db.Delete(ctx, toDBKey(key))
 }
 
+// get is Get without a context, for a query's lookups by id, which take none.
+func (a *dbAdapter) get(key ormdb.Key, dst any) error {
+	return a.db.Get(context.Background(), key, dst)
+}
+
 func (a *dbAdapter) Query(kind string) Query {
 	a.index(kind)
-	return &queryAdapter{q: a.db.Query(kind), db: a.db, kind: kind}
+	return &queryAdapter{q: a.db.Query(kind), db: a.db, kind: kind, get: a.get}
 }
 
 // indexer is a store that keeps an index per tagged field (ormdb.SQLiteDB).
@@ -318,7 +323,7 @@ func (t *txAdapter) Delete(_ context.Context, key Key) error {
 }
 
 func (t *txAdapter) Query(kind string) Query {
-	return &queryAdapter{q: t.tx.Query(kind), db: t.db, kind: kind}
+	return &queryAdapter{q: t.tx.Query(kind), db: t.db, kind: kind, get: t.tx.Get}
 }
 
 func (t *txAdapter) NewKey(kind, stringID string, intID int64, parent Key) Key {
@@ -351,28 +356,37 @@ func (t *txAdapter) Close() error { return nil }
 // queryAdapter wraps db.Query to satisfy orm.Query.
 type queryAdapter struct {
 	q    ormdb.Query
-	db   ormdb.DB
+	db   ormdb.DB // for NewKey
 	kind string
+
+	// get reads one row by key where q runs: in the transaction for a query made
+	// from one, so a lookup by id sees that transaction's own writes.
+	get func(key ormdb.Key, dst any) error
+}
+
+// with is q running next, on the same store or transaction.
+func (q *queryAdapter) with(next ormdb.Query) *queryAdapter {
+	return &queryAdapter{q: next, db: q.db, kind: q.kind, get: q.get}
 }
 
 func (q *queryAdapter) Filter(filterStr string, value any) Query {
-	return &queryAdapter{q: q.q.Filter(filterStr, value), db: q.db, kind: q.kind}
+	return q.with(q.q.Filter(filterStr, value))
 }
 
 func (q *queryAdapter) Order(fieldPath string) Query {
-	return &queryAdapter{q: q.q.Order(fieldPath), db: q.db, kind: q.kind}
+	return q.with(q.q.Order(fieldPath))
 }
 
 func (q *queryAdapter) Limit(limit int) Query {
-	return &queryAdapter{q: q.q.Limit(limit), db: q.db, kind: q.kind}
+	return q.with(q.q.Limit(limit))
 }
 
 func (q *queryAdapter) Offset(offset int) Query {
-	return &queryAdapter{q: q.q.Offset(offset), db: q.db, kind: q.kind}
+	return q.with(q.q.Offset(offset))
 }
 
 func (q *queryAdapter) Ancestor(ancestor Key) Query {
-	return &queryAdapter{q: q.q.Ancestor(toDBKey(ancestor)), db: q.db, kind: q.kind}
+	return q.with(q.q.Ancestor(toDBKey(ancestor)))
 }
 
 // After is q walking its kind in key order from after id (ormdb.Walker). A store
@@ -386,7 +400,7 @@ func After(q Query, id string) (Query, error) {
 	if !ok {
 		return nil, errors.New("orm: this store cannot walk a kind in key order")
 	}
-	return &queryAdapter{q: w.After(id), db: a.db, kind: a.kind}, nil
+	return a.with(w.After(id)), nil
 }
 
 func (q *queryAdapter) KeysOnly() Query {
@@ -427,7 +441,7 @@ func (q *queryAdapter) Count(ctx context.Context) (int, error) {
 
 func (q *queryAdapter) ById(id string, dst any) (Key, bool, error) {
 	key := q.db.NewKey(q.kind, id, 0, nil)
-	err := q.db.Get(context.Background(), key, dst)
+	err := q.get(key, dst)
 	if err != nil {
 		if err == ormdb.ErrNoSuchEntity {
 			return nil, false, nil
@@ -440,7 +454,7 @@ func (q *queryAdapter) ById(id string, dst any) (Key, bool, error) {
 func (q *queryAdapter) IdExists(id string) (Key, bool, error) {
 	key := q.db.NewKey(q.kind, id, 0, nil)
 	var dummy map[string]any
-	err := q.db.Get(context.Background(), key, &dummy)
+	err := q.get(key, &dummy)
 	if err != nil {
 		if err == ormdb.ErrNoSuchEntity {
 			return nil, false, nil
@@ -451,8 +465,11 @@ func (q *queryAdapter) IdExists(id string) (Key, bool, error) {
 }
 
 func (q *queryAdapter) KeyExists(key Key) (bool, error) {
+	if key == nil {
+		return false, ormdb.ErrInvalidKey
+	}
 	var dummy map[string]any
-	err := q.db.Get(context.Background(), toDBKey(key), &dummy)
+	err := q.get(toDBKey(key), &dummy)
 	if err != nil {
 		if err == ormdb.ErrNoSuchEntity {
 			return false, nil
