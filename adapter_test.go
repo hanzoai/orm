@@ -253,3 +253,53 @@ func TestSQLiteAdapterHooks(t *testing.T) {
 		t.Error("expected BeforeHook=true in stored entity")
 	}
 }
+
+// Two updates of one row in one transaction both commit: the second reads the
+// first, not the row as it was before the transaction.
+func TestSQLiteAdapterUpdatesInOneTransactionBuildOnEachOther(t *testing.T) {
+	db := newTestSQLite(t)
+	user := New[intgUser](db)
+	user.Name, user.Age = "Alice", 30
+	if err := user.Create(); err != nil {
+		t.Fatal(err)
+	}
+
+	err := db.RunInTransaction(t.Context(), func(tx DB) error {
+		if _, err := GetOrUpdate(tx, user.Id(), func(u *intgUser) { u.Name = "Bob" }); err != nil {
+			return err
+		}
+		_, err := GetOrUpdate(tx, user.Id(), func(u *intgUser) { u.Age = 31 })
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Get[intgUser](db, user.Id())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Bob" || got.Age != 31 {
+		t.Fatalf("committed %q, %d; want both updates: Bob, 31", got.Name, got.Age)
+	}
+}
+
+// GetOrCreate finds a row its own transaction created, instead of replacing it.
+func TestSQLiteAdapterGetOrCreateFindsRowFromItsTransaction(t *testing.T) {
+	db := newTestSQLite(t)
+	err := db.RunInTransaction(t.Context(), func(tx DB) error {
+		if _, _, err := GetOrCreate(tx, "alice", func(u *intgUser) { u.Name = "first" }); err != nil {
+			return err
+		}
+		u, created, err := GetOrCreate(tx, "alice", func(u *intgUser) { u.Name = "second" })
+		if err != nil {
+			return err
+		}
+		if created || u.Name != "first" {
+			t.Errorf("second GetOrCreate = %q, created %v; want first, false", u.Name, created)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

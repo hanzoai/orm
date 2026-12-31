@@ -107,4 +107,24 @@ func TestAdaptSQLOnPostgresTypedModel(t *testing.T) {
 	if err := db.Get(ctx, key, &acc); err != nil || acc.Seats != writers {
 		t.Fatalf("seats = %d, %v; want %d", acc.Seats, err, writers)
 	}
+
+	// A typed read by id inside a transaction sees that transaction's writes.
+	err = db.RunInTransaction(ctx, func(tx orm.DB) error {
+		for range 2 {
+			if _, err := orm.GetOrUpdate(tx, a.Id(), func(acc *pgAccount) { acc.Seats++ }); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = orm.Get[pgAccount](db, a.Id())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seats != 5 {
+		t.Fatalf("seats after two updates in one transaction = %d, want 5", got.Seats)
+	}
 }
