@@ -10,6 +10,25 @@ import (
 // silently be one — refused here instead, on both backends.
 const maxIdent = 63
 
+const dynamicTenantSchemaLen = 54 // "s_" + 52 lowercase unpadded base32 chars of SHA-256
+
+// IsDynamicTenantSchema reports whether s has the legacy per-tenant
+// s_<52-char-base32> schema format. orm/tenant stores always use a single
+// shared schema with a leading org_id column and forced RLS, never one schema
+// per tenant.
+func IsDynamicTenantSchema(s string) bool {
+	if len(s) != dynamicTenantSchemaLen || !strings.HasPrefix(s, "s_") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return false
+		}
+	}
+	return true
+}
+
 // ident validates one identifier: lowercase letters, digits and underscores,
 // not starting with a digit. That is the whole grammar a name has here, which
 // is what lets a name be quoted rather than escaped.

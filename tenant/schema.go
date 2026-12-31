@@ -726,6 +726,9 @@ func (st *store) roles(ctx context.Context) error {
 // which the platform scope acts as. None of them is a superuser or has
 // BYPASSRLS, and none is a member of another.
 func Provision(ctx context.Context, super *sql.DB, login, database string) error {
+	if IsDynamicTenantSchema(login) || IsDynamicTenantSchema(database) {
+		return fmt.Errorf("%w: provision login=%q database=%q", ErrDynamicTenantSchemaForbidden, login, database)
+	}
 	for _, n := range []string{login, login + "_platform", database} {
 		if err := ident(n); err != nil {
 			return fmt.Errorf("tenant: provision: %w", err)

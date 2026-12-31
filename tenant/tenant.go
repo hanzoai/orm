@@ -73,6 +73,11 @@ var (
 
 	// ErrForeignRow is a write naming an org other than the one it acts for.
 	ErrForeignRow = errors.New("tenant: the row names another org")
+
+	// ErrDynamicTenantSchemaForbidden is returned when a caller tries to open or
+	// provision orm/tenant with a dynamic per-tenant s_<hash> schema instead of a
+	// single shared per-app schema with leading org_id + forced RLS.
+	ErrDynamicTenantSchemaForbidden = errors.New("tenant: dynamic per-tenant s_<hash> schema is forbidden; use a single shared schema with org_id + forced RLS")
 )
 
 // Config opens a DB.
@@ -158,6 +163,9 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if st.pg {
 		if err := ident(cfg.Schema); err != nil {
 			return nil, fmt.Errorf("tenant: schema: %w", err)
+		}
+		if IsDynamicTenantSchema(cfg.Schema) {
+			return nil, fmt.Errorf("%w: %q", ErrDynamicTenantSchemaForbidden, cfg.Schema)
 		}
 	}
 	if len(cfg.Tables) == 0 {
