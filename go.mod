@@ -1,11 +1,11 @@
 module hanzo.ai/orm
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/hanzo-ds/go v1.0.1
 	github.com/hanzoai/xorm v1.4.5
-	github.com/hanzokv/go/v9 v9.22.0
+	github.com/hanzokv/go/v9 v9.23.0
 	github.com/jackc/pgx/v5 v5.11.0
 	hanzo.ai/dbx v1.17.6
 	hanzo.ai/sqlite v0.5.12
