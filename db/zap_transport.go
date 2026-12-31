@@ -36,6 +36,16 @@ const (
 	ZapMsgOpResponse  uint16 = 0x83
 	ZapMsgStreamFrame uint16 = 0x84
 
+	// Legacy ZAP-HTTP binary frame opcodes (zap-proto.io/http v0.3.x, used by
+	// live sql:19.0.3 over the exact same Pure-PQ mTLS 1.3 transport). Auto-
+	// negotiated per transport when a peer answers 0x02 instead of 0x83 so
+	// cloud and sql can roll independently with zero downtime.
+	zapMsgCompatV1Request      uint16 = 0x01
+	zapMsgCompatV1Response     uint16 = 0x02
+	zapMsgCompatV1ResponseHead uint16 = 0x03
+	zapMsgCompatV1Data         uint16 = 0x04
+	zapMsgCompatV1End          uint16 = 0x05
+
 	// Streaming flags on 0x83 OpResponse and 0x84 StreamFrame.
 	ZapEdgeFlagStreaming uint32 = 1 << 2
 	ZapStreamFlagEnd     uint32 = 1 << 1
@@ -62,6 +72,17 @@ const (
 	zapSFStreamID = 16
 	zapSFData     = 24
 	zapSFSlotSize = 32
+
+	compatReqMethod   = 0
+	compatReqTarget   = 8
+	compatReqProto    = 16
+	compatReqHeaders  = 24
+	compatReqBody     = 32
+	compatReqSlotSize = 48
+
+	compatRespStatus   = 0
+	compatRespBody     = 32
+	compatRespSlotSize = 48
 )
 
 // ZapHeaderPair is one key/value header encoded inside a binary ZAP frame.
@@ -271,6 +292,93 @@ func DecodeNativeStreamFrame(raw []byte) (flags uint32, data []byte, err error) 
 	return root.Uint32(zapSFFlags), append([]byte(nil), root.Bytes(zapSFData)...), nil
 }
 
+// --- Rolling-upgrade compatibility codec for 0x01/0x02 peers (sql:19.0.3) ---
+
+func zapFrameMsgType(raw []byte) (uint16, bool) {
+	msg, err := zaplib.Parse(raw)
+	if err != nil {
+		return 0, false
+	}
+	return msg.Flags() >> 8, true
+}
+
+func encodeCompatV1Headers(headers []ZapHeaderPair) []byte {
+	if len(headers) == 0 {
+		return nil
+	}
+	dst := make([]byte, 0, 4+len(headers)*32)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(headers)))
+	for _, h := range headers {
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(h.Key)))
+		dst = append(dst, h.Key...)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(h.Value)))
+		dst = append(dst, h.Value...)
+	}
+	return dst
+}
+
+// EncodeCompatV1Request encodes a zap-proto.io/http 0x01 FrameRequest binary
+// ZAP frame for rolling-upgrade interop with live sql:19.0.3 peers.
+func EncodeCompatV1Request(path string, hdrs []ZapHeaderPair, payload []byte) []byte {
+	hdrBytes := encodeCompatV1Headers(hdrs)
+	b := zaplib.NewBuilder(compatReqSlotSize + 16 + len(path) + len(hdrBytes) + len(payload) + 64)
+	ob := b.StartObject(compatReqSlotSize)
+	ob.SetText(compatReqMethod, http.MethodPost)
+	ob.SetText(compatReqTarget, path)
+	ob.SetText(compatReqProto, "ZAP-HTTP/1.0")
+	if len(hdrBytes) > 0 {
+		ob.SetBytes(compatReqHeaders, hdrBytes)
+	}
+	if len(payload) > 0 {
+		ob.SetBytes(compatReqBody, payload)
+	}
+	ob.FinishAsRoot()
+	frame := b.FinishWithFlags(zapMsgCompatV1Request << 8)
+	// Emit ZAP wire version 1 on legacy 0x01 compat frames so both older
+	// zap-proto.io/http servers (v1-only) and newer ones (v1+v2) accept it.
+	if len(frame) >= 6 {
+		binary.LittleEndian.PutUint16(frame[4:6], 1)
+	}
+	return frame
+}
+
+// DecodeCompatV1Response decodes a zap-proto.io/http 0x02 FrameResponse or
+// 0x03 FrameResponseHead binary ZAP frame.
+func DecodeCompatV1Response(raw []byte) (status uint32, isHead bool, payload []byte, err error) {
+	msg, err := zaplib.Parse(raw)
+	if err != nil {
+		return 0, false, nil, err
+	}
+	mt := msg.Flags() >> 8
+	if mt != zapMsgCompatV1Response && mt != zapMsgCompatV1ResponseHead {
+		return 0, false, nil, fmt.Errorf("db: zap: unexpected message type 0x%02x, want 0x%02x", mt, zapMsgCompatV1Response)
+	}
+	root := msg.Root()
+	status = uint32(root.Uint16(compatRespStatus))
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if mt == zapMsgCompatV1ResponseHead {
+		return status, true, nil, nil
+	}
+	return status, false, append([]byte(nil), root.Bytes(compatRespBody)...), nil
+}
+
+func decodeCompatV1Chunk(raw []byte) (isEnd bool, data []byte, err error) {
+	msg, err := zaplib.Parse(raw)
+	if err != nil {
+		return false, nil, err
+	}
+	switch mt := msg.Flags() >> 8; mt {
+	case zapMsgCompatV1Data:
+		return false, append([]byte(nil), msg.Root().Bytes(0)...), nil
+	case zapMsgCompatV1End:
+		return true, nil, nil
+	default:
+		return false, nil, fmt.Errorf("db: zap: unexpected compat stream frame type 0x%02x", mt)
+	}
+}
+
 // --- Connection-pooled / tx-pinned Pure Native Binary PQ ZAP transport ---
 
 type zapPooledConn struct {
@@ -284,6 +392,9 @@ type zapTransport struct {
 	hostHeader string
 	timeout    time.Duration
 	pinned     bool
+	parent     *zapTransport
+	compatV1   atomic.Bool
+	pinnedUsed atomic.Bool
 
 	mu         sync.Mutex
 	dialCtx    func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -291,6 +402,13 @@ type zapTransport struct {
 	idle       []*zapPooledConn
 	pinnedConn *zapPooledConn
 	pinnedDead bool
+}
+
+func (t *zapTransport) setCompatV1(v bool) {
+	t.compatV1.Store(v)
+	if t.parent != nil {
+		t.parent.compatV1.Store(v)
+	}
 }
 
 func newZapTransportWithDialer(network, addr string, dialCtx func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration, pinned bool) *zapTransport {
@@ -326,7 +444,10 @@ func (t *zapTransport) newPinned(timeout time.Duration) *zapTransport {
 	if timeout <= 0 {
 		timeout = t.timeout
 	}
-	return newZapTransportWithDialer(t.network, t.addr, fn, timeout, true)
+	pt := newZapTransportWithDialer(t.network, t.addr, fn, timeout, true)
+	pt.parent = t
+	pt.compatV1.Store(t.compatV1.Load())
+	return pt
 }
 
 func (t *zapTransport) dialConn(ctx context.Context) (*zapPooledConn, error) {
@@ -424,13 +545,39 @@ func (t *zapTransport) release(pc *zapPooledConn, ok bool) {
 
 // DoContext sends one 0x82 OpRequest (POST path, JSON payload) and reads the
 // 0x83 OpResponse (and any trailing 0x84 StreamFrames when streaming).
+// If the peer answers with a legacy 0x02 FrameResponse (e.g. live sql:19.0.3
+// over Pure-PQ mTLS 1.3), DoContext caches compat mode on the transport and
+// retries once using 0x01/0x02 frames; if a compat peer later upgrades to
+// 0x82/0x83, DoContext flips back automatically.
 func (t *zapTransport) DoContext(ctx context.Context, path string, body []byte) (uint32, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
+	useCompat := t.compatV1.Load()
+	status, out, retryOther, err := t.doOnce(ctx, path, body, useCompat)
+	if retryOther && ctx.Err() == nil && (!t.pinned || !t.pinnedUsed.Load()) {
+		nextCompat := !useCompat
+		t.setCompatV1(nextCompat)
+		if t.pinned {
+			t.mu.Lock()
+			t.pinnedDead = false
+			t.mu.Unlock()
+		}
+		status, out, _, err = t.doOnce(ctx, path, body, nextCompat)
+	}
+	if err == nil && t.pinned {
+		t.pinnedUsed.Store(true)
+	}
+	return status, out, err
+}
+
+func (t *zapTransport) doOnce(ctx context.Context, path string, body []byte, useCompat bool) (uint32, []byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, false, err
+	}
 	pc, err := t.acquire(ctx)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 
 	var canceled atomic.Bool
@@ -448,18 +595,24 @@ func (t *zapTransport) DoContext(ctx context.Context, path string, body []byte) 
 		_ = pc.conn.SetDeadline(dl)
 	}
 
-	reqFrame := EncodeNativeOpRequest("POST "+path, []ZapHeaderPair{
+	hdrs := []ZapHeaderPair{
 		{Key: "Host", Value: t.hostHeader},
 		{Key: "Content-Type", Value: "application/json"},
-	}, body)
+	}
+	var reqFrame []byte
+	if useCompat {
+		reqFrame = EncodeCompatV1Request(path, hdrs, body)
+	} else {
+		reqFrame = EncodeNativeOpRequest("POST "+path, hdrs, body)
+	}
 
 	if err := WriteNativeZAPFrame(pc.conn, reqFrame); err != nil {
 		stop()
 		t.release(pc, false)
 		if ctx.Err() != nil {
-			return 0, nil, ctx.Err()
+			return 0, nil, false, ctx.Err()
 		}
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 
 	respRaw, err := ReadNativeZAPFrame(pc.br)
@@ -467,50 +620,104 @@ func (t *zapTransport) DoContext(ctx context.Context, path string, body []byte) 
 		stop()
 		t.release(pc, false)
 		if ctx.Err() != nil {
-			return 0, nil, ctx.Err()
+			return 0, nil, false, ctx.Err()
 		}
-		return 0, nil, err
+		return 0, nil, false, err
 	}
 
-	status, edgeFlags, _, payload, err := DecodeNativeOpResponse(respRaw)
-	if err != nil {
+	mt, hasMT := zapFrameMsgType(respRaw)
+	if !useCompat && hasMT && (mt == zapMsgCompatV1Response || mt == zapMsgCompatV1ResponseHead) {
 		stop()
 		t.release(pc, false)
-		return 0, nil, err
+		return 0, nil, true, nil
+	}
+	if useCompat && hasMT && mt == ZapMsgOpResponse {
+		stop()
+		t.release(pc, false)
+		return 0, nil, true, nil
 	}
 
-	var out []byte
-	if edgeFlags&ZapEdgeFlagStreaming != 0 {
-		var buf bytes.Buffer
-		if len(payload) > 0 {
-			buf.Write(payload)
+	var (
+		status uint32
+		out    []byte
+	)
+	if useCompat {
+		var isHead bool
+		status, isHead, out, err = DecodeCompatV1Response(respRaw)
+		if err != nil {
+			stop()
+			t.release(pc, false)
+			return 0, nil, false, err
 		}
-		for {
-			chunkRaw, rerr := ReadNativeZAPFrame(pc.br)
-			if rerr != nil {
-				stop()
-				t.release(pc, false)
-				if ctx.Err() != nil {
-					return 0, nil, ctx.Err()
+		if isHead {
+			var buf bytes.Buffer
+			for {
+				chunkRaw, rerr := ReadNativeZAPFrame(pc.br)
+				if rerr != nil {
+					stop()
+					t.release(pc, false)
+					if ctx.Err() != nil {
+						return 0, nil, false, ctx.Err()
+					}
+					return 0, nil, false, rerr
 				}
-				return 0, nil, rerr
+				isEnd, data, serr := decodeCompatV1Chunk(chunkRaw)
+				if serr != nil {
+					stop()
+					t.release(pc, false)
+					return 0, nil, false, serr
+				}
+				if len(data) > 0 {
+					buf.Write(data)
+				}
+				if isEnd {
+					break
+				}
 			}
-			flags, data, serr := DecodeNativeStreamFrame(chunkRaw)
-			if serr != nil {
-				stop()
-				t.release(pc, false)
-				return 0, nil, serr
-			}
-			if len(data) > 0 {
-				buf.Write(data)
-			}
-			if flags&ZapStreamFlagEnd != 0 {
-				break
-			}
+			out = buf.Bytes()
 		}
-		out = buf.Bytes()
 	} else {
-		out = payload
+		var edgeFlags uint32
+		var payload []byte
+		status, edgeFlags, _, payload, err = DecodeNativeOpResponse(respRaw)
+		if err != nil {
+			stop()
+			t.release(pc, false)
+			return 0, nil, false, err
+		}
+
+		if edgeFlags&ZapEdgeFlagStreaming != 0 {
+			var buf bytes.Buffer
+			if len(payload) > 0 {
+				buf.Write(payload)
+			}
+			for {
+				chunkRaw, rerr := ReadNativeZAPFrame(pc.br)
+				if rerr != nil {
+					stop()
+					t.release(pc, false)
+					if ctx.Err() != nil {
+						return 0, nil, false, ctx.Err()
+					}
+					return 0, nil, false, rerr
+				}
+				flags, data, serr := DecodeNativeStreamFrame(chunkRaw)
+				if serr != nil {
+					stop()
+					t.release(pc, false)
+					return 0, nil, false, serr
+				}
+				if len(data) > 0 {
+					buf.Write(data)
+				}
+				if flags&ZapStreamFlagEnd != 0 {
+					break
+				}
+			}
+			out = buf.Bytes()
+		} else {
+			out = payload
+		}
 	}
 
 	clean := stop() && !canceled.Load()
@@ -518,7 +725,7 @@ func (t *zapTransport) DoContext(ctx context.Context, path string, body []byte) 
 		_ = pc.conn.SetDeadline(time.Time{})
 	}
 	t.release(pc, clean)
-	return status, out, nil
+	return status, out, false, nil
 }
 
 // CloseIdleConnections drops every idle pooled connection (and any pinned tx conn).
