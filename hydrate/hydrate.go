@@ -108,6 +108,7 @@ type Planner struct {
 	defaultKVTTL       time.Duration
 	defaultBlobWorkers int
 	asyncWG            sync.WaitGroup
+	close              func() error
 }
 
 // NewPlanner constructs a 4-tier Planner with sensible defaults.
@@ -143,6 +144,15 @@ func (p *Planner) BlobCache() *BlobCache {
 // WaitAsync blocks until all in-flight asynchronous Datastore appends finish.
 func (p *Planner) WaitAsync() {
 	p.asyncWG.Wait()
+}
+
+// Close waits for appends in flight and closes the stores Open opened.
+func (p *Planner) Close() error {
+	p.asyncWG.Wait()
+	if p.close == nil {
+		return nil
+	}
+	return p.close()
 }
 
 // Get hydrates a single record by ID using GetBatch.
