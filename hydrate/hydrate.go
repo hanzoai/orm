@@ -2,7 +2,6 @@ package hydrate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sort"
 	"sync"
@@ -10,6 +9,9 @@ import (
 )
 
 const DefaultKVTTL = 5 * time.Minute
+
+// kvPrefix names the binary record form, so no entry of another form is read.
+const kvPrefix = "zap:"
 
 var (
 	ErrNilSQL       = errors.New("hydrate: sql store is nil")
@@ -60,27 +62,6 @@ type Datastore interface {
 	Append(ctx context.Context, kind string, recs []Record) error
 }
 
-// Codec encodes and decodes records for the KV tier.
-type Codec interface {
-	Encode(rec Record) ([]byte, error)
-	Decode(data []byte) (Record, error)
-}
-
-// JSONCodec is the default stdlib JSON codec for KV payloads.
-type JSONCodec struct{}
-
-func (JSONCodec) Encode(rec Record) ([]byte, error) {
-	return json.Marshal(rec)
-}
-
-func (JSONCodec) Decode(data []byte) (Record, error) {
-	var rec Record
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return Record{}, err
-	}
-	return rec, nil
-}
-
 // ReadOpts controls tier selection, projection, and caching for read plans.
 type ReadOpts struct {
 	StrongConsistency bool          // Bypass KV and read directly from SQL.
@@ -112,7 +93,6 @@ type PlannerConfig struct {
 	Datastore          Datastore
 	Blobs              Blobs
 	BlobCache          *BlobCache
-	Codec              Codec
 	DefaultKVTTL       time.Duration
 	DefaultBlobWorkers int
 }
@@ -125,18 +105,14 @@ type Planner struct {
 	ds                 Datastore
 	blobs              Blobs
 	blobCache          *BlobCache
-	codec              Codec
 	defaultKVTTL       time.Duration
 	defaultBlobWorkers int
 	asyncWG            sync.WaitGroup
+	close              func() error
 }
 
 // NewPlanner constructs a 4-tier Planner with sensible defaults.
 func NewPlanner(cfg PlannerConfig) *Planner {
-	codec := cfg.Codec
-	if codec == nil {
-		codec = JSONCodec{}
-	}
 	kvTTL := cfg.DefaultKVTTL
 	if kvTTL <= 0 {
 		kvTTL = DefaultKVTTL
@@ -155,7 +131,6 @@ func NewPlanner(cfg PlannerConfig) *Planner {
 		ds:                 cfg.Datastore,
 		blobs:              cfg.Blobs,
 		blobCache:          blobCache,
-		codec:              codec,
 		defaultKVTTL:       kvTTL,
 		defaultBlobWorkers: workers,
 	}
@@ -169,6 +144,15 @@ func (p *Planner) BlobCache() *BlobCache {
 // WaitAsync blocks until all in-flight asynchronous Datastore appends finish.
 func (p *Planner) WaitAsync() {
 	p.asyncWG.Wait()
+}
+
+// Close waits for appends in flight and closes the stores Open opened.
+func (p *Planner) Close() error {
+	p.asyncWG.Wait()
+	if p.close == nil {
+		return nil
+	}
+	return p.close()
 }
 
 // Get hydrates a single record by ID using GetBatch.
@@ -207,7 +191,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 
 	var sqlMisses []string
 	if p.kv != nil && !bypassKV {
-		kvHits, err := p.kv.GetBatch(ctx, kind, uniqueIDs)
+		kvHits, err := p.kv.GetBatch(ctx, kvPrefix+kind, uniqueIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +201,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 				sqlMisses = append(sqlMisses, id)
 				continue
 			}
-			rec, decErr := p.codec.Decode(vb.Data)
+			rec, decErr := Decode(vb.Data)
 			if decErr != nil {
 				sqlMisses = append(sqlMisses, id)
 				continue
@@ -257,7 +241,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 			if toCache != nil {
 				kvRec := rec
 				kvRec.Blobs = nil
-				if raw, encErr := p.codec.Encode(kvRec); encErr == nil {
+				if raw, encErr := Encode(kvRec); encErr == nil {
 					toCache[id] = VersionedBytes{
 						Version: rec.Version,
 						Fence:   rec.Fence,
@@ -271,7 +255,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 			if ttl <= 0 {
 				ttl = p.defaultKVTTL
 			}
-			_ = p.kv.SetBatchVersioned(ctx, kind, toCache, ttl)
+			_ = p.kv.SetBatchVersioned(ctx, kvPrefix+kind, toCache, ttl)
 		}
 	}
 
@@ -485,7 +469,7 @@ func (p *Planner) Put(ctx context.Context, kind string, rec Record, opts WriteOp
 
 	// Stage 3: Version-gated KV write-through.
 	if p.kv != nil && !opts.SkipKV {
-		raw, encErr := p.codec.Encode(sqlRec)
+		raw, encErr := Encode(sqlRec)
 		if encErr != nil {
 			return ver, encErr
 		}
@@ -500,7 +484,7 @@ func (p *Planner) Put(ctx context.Context, kind string, rec Record, opts WriteOp
 				Data:    raw,
 			},
 		}
-		if kvErr := p.kv.SetBatchVersioned(ctx, kind, items, ttl); kvErr != nil {
+		if kvErr := p.kv.SetBatchVersioned(ctx, kvPrefix+kind, items, ttl); kvErr != nil {
 			return ver, kvErr
 		}
 	}
