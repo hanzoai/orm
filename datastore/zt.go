@@ -13,6 +13,10 @@ import (
 	"sync"
 )
 
+// DefaultZAPPort is the canonical Pure-PQ mTLS 1.3 ZAP port used when a .zt
+// address omits an explicit port.
+const DefaultZAPPort = "9999"
+
 // ZTDialFunc dials a logical Hanzo Zero Trust (hanzozt) service name (e.g.
 // "datastore") over the process's shared fabric context.
 type ZTDialFunc func(ctx context.Context, service string) (net.Conn, error)
@@ -23,8 +27,8 @@ var (
 )
 
 // RegisterZTDialer registers the process-wide Hanzo Zero Trust fabric dialer
-// used whenever DATASTORE_ADDR targets a logical ZT service ("zt://datastore",
-// "datastore.zt", or "datastore.zt:9010").
+// used whenever DATASTORE_ADDR targets a logical ZT service ("zap://datastore.zt",
+// "zt://datastore", "datastore.zt", or "datastore.zt:9999").
 func RegisterZTDialer(fn ZTDialFunc) {
 	ztDialMu.Lock()
 	defaultZTDial = fn
@@ -38,10 +42,41 @@ func registeredZTDialer() ZTDialFunc {
 	return fn
 }
 
+func parseUDSAddr(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	idx := strings.Index(s, "://")
+	if idx < 0 {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(s[:idx]))
+	isUnix := false
+	for _, tok := range strings.Split(scheme, "+") {
+		if tok == "unix" {
+			isUnix = true
+			break
+		}
+	}
+	if !isUnix {
+		return "", false
+	}
+	sock := s[idx+3:]
+	if i := strings.IndexAny(sock, "?#"); i >= 0 {
+		sock = sock[:i]
+	}
+	sock = strings.TrimSpace(sock)
+	if sock == "" {
+		return "", false
+	}
+	return sock, true
+}
+
 func parseZTAddr(raw string) (service, dialAddr string, isZT bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", raw, false
+	}
+	if sock, ok := parseUDSAddr(s); ok {
+		return "unix://" + sock, sock, true
 	}
 	explicitZT := false
 	if idx := strings.Index(s, "://"); idx >= 0 {
@@ -67,7 +102,7 @@ func parseZTAddr(raw string) (service, dialAddr string, isZT bool) {
 		return "", raw, false
 	}
 	if port == "" {
-		port = "9010"
+		port = DefaultZAPPort
 	}
 	if strings.HasSuffix(host, ".zt") {
 		svc := strings.TrimSuffix(host, ".zt")
@@ -83,6 +118,11 @@ func parseZTAddr(raw string) (service, dialAddr string, isZT bool) {
 }
 
 func ztDialContext(service string) func(ctx context.Context, addr string) (net.Conn, error) {
+	if sock, ok := parseUDSAddr(service); ok {
+		return func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}
+	}
 	return func(ctx context.Context, _ string) (net.Conn, error) {
 		fn := registeredZTDialer()
 		if fn == nil {
