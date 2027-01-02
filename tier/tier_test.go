@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -383,7 +384,8 @@ func TestSQLRefusesAnEvent(t *testing.T) {
 }
 
 type session struct {
-	Ends time.Time `json:"ends"`
+	Ends      time.Time `json:"ends"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 // Get, Put and Query reach an event's home by themselves.
@@ -415,17 +417,25 @@ func TestEventsGoToTheirHome(t *testing.T) {
 }
 
 func TestExpiredRecordsAreDeletedForGood(t *testing.T) {
-	db.Declare("session", db.Spec{Dead: func(raw []byte, now time.Time) bool {
+	db.Declare("session", db.Spec{Since: "createdAt", MinAge: time.Hour, Dead: func(raw []byte, now time.Time) bool {
 		var v session
 		return json.Unmarshal(raw, &v) == nil && now.After(v.Ends)
 	}})
 	ctx := context.Background()
 	s := New(database(t), Stores{})
 	over, live := s.NewKey("session", "s1", 0, nil), s.NewKey("session", "s2", 0, nil)
-	for key, ends := range map[db.Key]time.Time{over: old, live: time.Now().Add(time.Hour)} {
-		if _, err := s.Put(ctx, key, session{ends}); err != nil {
+	young := s.NewKey("session", "s3", 0, nil)
+	for key, v := range map[db.Key]session{
+		over:  {Ends: old, CreatedAt: old},
+		live:  {Ends: time.Now().Add(time.Hour), CreatedAt: old},
+		young: {Ends: old, CreatedAt: time.Now().UTC()},
+	} {
+		if _, err := s.Put(ctx, key, v); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if report, err := s.Report(ctx); err != nil || !strings.Contains(report, "session: 1 records are over") {
+		t.Fatalf("%q %v", report, err)
 	}
 	if n, err := s.Expire(ctx, "session"); err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
@@ -434,37 +444,141 @@ func TestExpiredRecordsAreDeletedForGood(t *testing.T) {
 	if err := s.Get(ctx, over, &got); !errors.Is(err, db.ErrNoSuchEntity) {
 		t.Fatalf("over: %v", err)
 	}
-	if err := s.Get(ctx, live, &got); err != nil {
-		t.Fatalf("live: %v", err)
+	for _, key := range []db.Key{live, young} {
+		if err := s.Get(ctx, key, &got); err != nil {
+			t.Fatalf("%s: %v", key.Encode(), err)
+		}
 	}
 }
 
-// An event table moves once: a report changes nothing, and rows are deleted
-// only after every one is in the datastore.
-func TestDrain(t *testing.T) {
-	db.Declare("visit", db.Spec{})
+// A grant with a consumed refresh token, or a refresh token with no expiry, is
+// not over, whatever its access token.
+func TestExpiryKeepsWhatTheRuleKeeps(t *testing.T) {
+	type grant struct {
+		Refresh       string `json:"refresh"`
+		RefreshEnds   int64  `json:"refreshEnds"`
+		RefreshBurned bool   `json:"refreshBurned"`
+	}
+	db.Declare("grant", db.Spec{Dead: func(raw []byte, now time.Time) bool {
+		var g grant
+		if json.Unmarshal(raw, &g) != nil {
+			return false
+		}
+		return g.Refresh == "" || g.RefreshEnds != 0 && now.Unix() > g.RefreshEnds
+	}})
 	ctx := context.Background()
-	sql := database(t)
-	for i := range 250 {
-		row := map[string]string{"createdTime": "2026-01-0" + fmt.Sprint(1+i%3) + "T00:00:00Z"}
-		if _, err := sql.Put(ctx, sql.NewKey("visit", fmt.Sprintf("v%03d", i), 0, nil), row); err != nil {
+	s := New(database(t), Stores{})
+	rows := map[string]grant{
+		"burned":  {Refresh: "h", RefreshEnds: time.Now().Add(time.Hour).Unix(), RefreshBurned: true},
+		"endless": {Refresh: "h"},
+		"spent":   {},
+	}
+	for id, g := range rows {
+		if _, err := s.Put(ctx, s.NewKey("grant", id, 0, nil), g); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Declare("visit", db.Spec{Home: db.HomeDatastore})
+	if n, err := s.Expire(ctx, "grant"); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	for _, id := range []string{"burned", "endless"} {
+		var got grant
+		if err := s.Get(ctx, s.NewKey("grant", id, 0, nil), &got); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+}
+
+const hold = 7 * 24 * time.Hour
+
+type act struct {
+	Org         string `json:"org"`
+	CreatedTime string `json:"createdTime"`
+}
+
+// trail is a store with a held kind and the event file behind it.
+func trail(t *testing.T) (*Store, db.DB, db.DB) {
+	t.Helper()
+	db.Declare("trail", db.Spec{Home: db.HomeDatastore, Hold: hold, TimeColumn: "createdTime"})
 	events, err := db.NewSQLiteDB(&db.SQLiteDBConfig{Path: filepath.Join(t.TempDir(), "events.db"), Events: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Drain(ctx, sql, events, "visit", false)
-	if err != nil || r.Complete() || r.Copied != 0 || r.Deleted != 0 || len(r.Days) != 3 {
-		t.Fatalf("report: %v %v", r, err)
+	sql := database(t)
+	return New(sql, Stores{Events: events}), sql, events
+}
+
+func count(t *testing.T, d db.DB, want int) {
+	t.Helper()
+	n, err := d.Query("trail").Filter("org=", "acme").Count(context.Background())
+	if err != nil || n != want {
+		t.Fatalf("count %d %v, want %d", n, err, want)
 	}
-	r, err = Drain(ctx, sql, events, "visit", true)
-	if err != nil || !r.Complete() || r.Copied != 250 || r.Deleted != 250 {
-		t.Fatalf("apply: %v %v", r, err)
+}
+
+func TestRolledBackTransactionLeavesNoRow(t *testing.T) {
+	ctx := context.Background()
+	s, sql, events := trail(t)
+	key := s.NewKey("trail", "a1", 0, nil)
+	boom := errors.New("boom")
+	err := s.RunInTransaction(ctx, func(tx db.Transaction) error {
+		if _, err := tx.Put(key, act{Org: "acme", CreatedTime: time.Now().UTC().Format(time.RFC3339)}); err != nil {
+			return err
+		}
+		n, err := tx.Query("trail").Filter("org=", "acme").Count(ctx)
+		if err != nil || n != 1 {
+			return fmt.Errorf("inside: %d %v", n, err)
+		}
+		return boom
+	}, nil)
+	if !errors.Is(err, boom) {
+		t.Fatal(err)
 	}
-	if n, err := sql.Query("visit").Count(ctx); err != nil || n != 0 {
-		t.Fatalf("%d left in sql, %v", n, err)
+	count(t, s, 0)
+	count(t, sql, 0)
+	count(t, events, 0)
+}
+
+func TestHeldRecordsMoveAndAreCountedOnce(t *testing.T) {
+	ctx := context.Background()
+	s, sql, events := trail(t)
+	keys := make([]db.Key, 6)
+	for i := range keys {
+		at := old
+		if i == 5 {
+			at = time.Now()
+		}
+		keys[i] = s.NewKey("trail", fmt.Sprintf("a%d", i), 0, nil)
+		if _, err := s.Put(ctx, keys[i], act{Org: "acme", CreatedTime: at.UTC().Format(time.RFC3339)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A batch inserted and not yet deleted.
+	for _, k := range keys[:3] {
+		var raw json.RawMessage
+		if err := sql.Get(ctx, k, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := events.Put(ctx, k, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(t, s, 6)
+	var all []act
+	if got, err := s.Query("trail").Order("createdTime").GetAll(ctx, &all); err != nil || len(got) != 6 {
+		t.Fatalf("%d %v", len(got), err)
+	}
+	if n, err := s.Ship(ctx, "trail"); err != nil || n != 5 {
+		t.Fatalf("shipped %d %v", n, err)
+	}
+	count(t, sql, 1)
+	count(t, events, 5)
+	count(t, s, 6)
+	var got act
+	if err := s.Get(ctx, keys[0], &got); err != nil || got.Org != "acme" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := s.Query("trail").Ancestor(keys[0]).Count(ctx); err == nil {
+		t.Fatal("Ancestor was ignored")
 	}
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,12 +25,36 @@ var ErrHome = errors.New("db: the kind's home is not sql")
 
 // Spec is where a kind lives. A kind with an Org field may move to the archive
 // when idle; one without never does. Keep lists the fields an archived record
-// still answers queries by. Dead, when set, says a record is over and may be deleted.
+// still answers queries by.
+//
+// A datastore kind with a Hold is written to SQL and moved after it; one
+// without is written to the datastore. OrgColumn and TimeColumn name the fields
+// the datastore sorts by.
+//
+// Dead says a record is over and may be deleted. Only records whose Since field
+// is older than MinAge are asked.
 type Spec struct {
-	Home Home
-	Org  string
-	Keep []string
-	Dead func(data []byte, now time.Time) bool
+	Home       Home
+	Org        string
+	Keep       []string
+	Hold       time.Duration
+	OrgColumn  string
+	TimeColumn string
+	Dead       func(data []byte, now time.Time) bool
+	Since      string
+	MinAge     time.Duration
+}
+
+// OrgField is the field holding a record's organization, "org" if not named.
+func (s Spec) OrgField() string { return cmp.Or(s.OrgColumn, "org") }
+
+// TimeField is the field holding when a record happened, "createdAt" if not
+// named.
+func (s Spec) TimeField() string { return cmp.Or(s.TimeColumn, "createdAt") }
+
+// TxPurger is a transaction that can remove a record for good.
+type TxPurger interface {
+	Purge(key Key) error
 }
 
 // Purger is a database that can remove a record for good, where Delete leaves a
@@ -68,7 +93,7 @@ func Archivable() []string {
 
 // Writable reports whether SQL may hold kind.
 func Writable(kind string) error {
-	if SpecOf(kind).Home != HomeSQL {
+	if s := SpecOf(kind); s.Home != HomeSQL && (s.Home != HomeDatastore || s.Hold == 0) {
 		return fmt.Errorf("%w: %q", ErrHome, kind)
 	}
 	return nil
@@ -93,6 +118,14 @@ func Expiring() []string {
 	defer specsMu.RUnlock()
 	kinds := slices.Sorted(maps.Keys(specs))
 	return slices.DeleteFunc(kinds, func(k string) bool { return specs[k].Dead == nil })
+}
+
+// Held is the datastore kinds that stay in SQL for a time, sorted.
+func Held() []string {
+	specsMu.RLock()
+	defer specsMu.RUnlock()
+	kinds := slices.Sorted(maps.Keys(specs))
+	return slices.DeleteFunc(kinds, func(k string) bool { return specs[k].Home != HomeDatastore || specs[k].Hold == 0 })
 }
 
 // Events reports whether any kind's home is the datastore.

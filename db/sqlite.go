@@ -1462,6 +1462,12 @@ func (t *sqliteTransaction) Get(key Key, dst any) error {
 // via db.writeMu (see SQLiteDB.RunInTransaction), so a simple Get under an
 // active write-tx is effectively row-exclusive. Concurrent txs on the same
 // *SQLiteDB cannot overlap at all.
+// Purge removes the row.
+func (t *sqliteTransaction) Purge(key Key) error {
+	_, err := t.tx.Exec(`DELETE FROM _entities WHERE id = ? AND kind = ?`, key.Encode(), key.Kind())
+	return err
+}
+
 func (t *sqliteTransaction) GetForUpdate(key Key, dst any) error {
 	return t.Get(key, dst)
 }

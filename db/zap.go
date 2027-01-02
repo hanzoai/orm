@@ -1234,6 +1234,9 @@ type zapTransaction struct {
 	ctx context.Context
 }
 
+// Purge removes the row.
+func (t *zapTransaction) Purge(key Key) error { return t.db.Purge(t.ctx, key) }
+
 func (t *zapTransaction) Get(key Key, dst any) error {
 	return t.db.Get(t.ctx, key, dst)
 }

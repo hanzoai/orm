@@ -615,6 +615,12 @@ type pgTransaction struct {
 	ctx context.Context
 }
 
+// Purge removes the row.
+func (t *pgTransaction) Purge(key Key) error {
+	_, err := t.tx.ExecContext(t.ctx, `DELETE FROM `+t.db.table()+` WHERE id = $1 AND kind = $2`, key.Encode(), key.Kind())
+	return serialization(err)
+}
+
 func (t *pgTransaction) Get(key Key, dst any) error {
 	return t.db.get(t.ctx, t.tx, key, dst, "")
 }

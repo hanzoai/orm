@@ -14,10 +14,20 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
-const eventsDDL = `CREATE TABLE IF NOT EXISTS _events (kind LowCardinality(String), id String, data String,
-	at DateTime64(3) DEFAULT now64(3)) ENGINE = ReplacingMergeTree(at) ORDER BY (kind, id)`
+// Sorted by organization first and partitioned by the month of the record's own
+// time, so a storage policy can keep old months on S3. written picks the last
+// version of an id.
+const eventsDDL = `CREATE TABLE IF NOT EXISTS _events (org String, kind LowCardinality(String), id String,
+	at DateTime64(3), data String, written DateTime64(3) DEFAULT now64(3),
+	INDEX by_id id TYPE bloom_filter GRANULARITY 4)
+	ENGINE = ReplacingMergeTree(written) PARTITION BY toYYYYMM(at) ORDER BY (org, kind, at, id)`
+
+// The server gathers single inserts into one part and answers when it is
+// written.
+const insertEvents = `INSERT INTO _events (org, kind, id, at, data) SETTINGS async_insert=1, wait_for_async_insert=1 VALUES `
 
 var errAppendOnly = errors.New("db: events are only added")
 
@@ -40,7 +50,8 @@ func (e *events) table(ctx context.Context) error {
 	return err
 }
 
-func (e *events) Put(ctx context.Context, key Key, src any) (Key, error) {
+// row is the values of one record's insert.
+func (e *events) row(key Key, src any) ([]any, error) {
 	if key == nil || key.Incomplete() {
 		return nil, ErrInvalidKey
 	}
@@ -48,10 +59,35 @@ func (e *events) Put(ctx context.Context, key Key, src any) (Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("db: an event must be an object: %w", err)
+	}
+	spec := SpecOf(key.Kind())
+	org, _ := doc[spec.OrgField()].(string)
+	at := time.Now()
+	if text, ok := doc[spec.TimeField()].(string); ok {
+		if t, err := time.Parse(time.RFC3339, text); err == nil {
+			at = t
+		}
+	}
+	return []any{org, key.Kind(), key.Encode(), at.UTC(), string(data)}, nil
+}
+
+func (e *events) insert(ctx context.Context, n int, args []any) error {
 	if err := e.table(ctx); err != nil {
+		return err
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?, ?), ", n), ", ")
+	return e.ds.Exec(ctx, insertEvents+values, args...)
+}
+
+func (e *events) Put(ctx context.Context, key Key, src any) (Key, error) {
+	args, err := e.row(key, src)
+	if err != nil {
 		return nil, err
 	}
-	return key, e.ds.Exec(ctx, `INSERT INTO _events (kind, id, data) VALUES (?, ?, ?)`, key.Kind(), key.Encode(), string(data))
+	return key, e.insert(ctx, 1, args)
 }
 
 // CreateIfAbsent looks, then adds. Two writers of one id can both create it.
@@ -71,7 +107,7 @@ func (e *events) Get(ctx context.Context, key Key, dst any) error {
 	if err := e.table(ctx); err != nil {
 		return err
 	}
-	rows, err := e.ds.Query(ctx, `SELECT data FROM _events WHERE kind = ? AND id = ? ORDER BY at DESC LIMIT 1`, key.Kind(), key.Encode())
+	rows, err := e.ds.Query(ctx, `SELECT data FROM _events WHERE kind = ? AND id = ? ORDER BY written DESC LIMIT 1`, key.Kind(), key.Encode())
 	if err != nil {
 		return err
 	}
@@ -81,30 +117,48 @@ func (e *events) Get(ctx context.Context, key Key, dst any) error {
 	return json.Unmarshal([]byte(fmt.Sprint(rows[0]["data"])), dst)
 }
 
+// GetMulti reads keys of one kind in one query.
 func (e *events) GetMulti(ctx context.Context, keys []Key, dst any) error {
-	found := make(map[string][]byte, len(keys))
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := e.table(ctx); err != nil {
+		return err
+	}
+	args := []any{keys[0].Kind()}
 	for _, k := range keys {
-		var raw json.RawMessage
-		if err := e.Get(ctx, k, &raw); err == nil {
-			found[k.Encode()] = raw
-		} else if !errors.Is(err, ErrNoSuchEntity) {
-			return err
-		}
+		args = append(args, k.Encode())
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?, ", len(keys)), ", ")
+	rows, err := e.ds.Query(ctx, `SELECT id, argMax(data, written) AS data FROM _events WHERE kind = ? AND id IN (`+marks+`) GROUP BY id`, args...)
+	if err != nil {
+		return err
+	}
+	found := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		found[fmt.Sprint(row["id"])] = []byte(fmt.Sprint(row["data"]))
 	}
 	return placeEntities(keys, found, dst)
 }
 
+// PutMulti adds records in one insert.
 func (e *events) PutMulti(ctx context.Context, keys []Key, src any) ([]Key, error) {
 	v := reflect.ValueOf(src)
 	if v.Kind() != reflect.Slice || v.Len() != len(keys) {
 		return nil, errors.New("db: keys and src must have same length")
 	}
+	if len(keys) == 0 {
+		return keys, nil
+	}
+	var args []any
 	for i, k := range keys {
-		if _, err := e.Put(ctx, k, v.Index(i).Interface()); err != nil {
+		row, err := e.row(k, v.Index(i).Interface())
+		if err != nil {
 			return nil, err
 		}
+		args = append(args, row...)
 	}
-	return keys, nil
+	return keys, e.insert(ctx, len(keys), args)
 }
 
 func (e *events) Delete(context.Context, Key) error        { return errAppendOnly }
@@ -152,6 +206,7 @@ type eventQuery struct {
 	order         string
 	after         bool
 	limit, offset int
+	org           *string // read first, as the table is sorted
 	err           error
 }
 
@@ -185,6 +240,9 @@ func (q *eventQuery) FilterField(name, op string, value any) Query {
 	default:
 		n.where = append(append([]string{}, q.where...), expr+" "+op+" ?")
 		n.args = append(append([]any{}, q.args...), value)
+		if org, ok := value.(string); ok && op == "=" && ToJSONFieldName(name) == SpecOf(q.kind).OrgField() {
+			n.org = &org
+		}
 	}
 	return &n
 }
@@ -209,11 +267,17 @@ func (q *eventQuery) Order(name string) Query {
 func (q *eventQuery) OrderDesc(name string) Query { return q.Order("-" + name) }
 func (q *eventQuery) Limit(limit int) Query       { n := *q; n.limit = limit; return &n }
 func (q *eventQuery) Offset(offset int) Query     { n := *q; n.offset = offset; return &n }
-func (q *eventQuery) Project(...string) Query     { return q }
-func (q *eventQuery) Distinct() Query             { return q }
-func (q *eventQuery) Ancestor(Key) Query          { return q }
-func (q *eventQuery) Start(Cursor) Query          { return q }
-func (q *eventQuery) End(Cursor) Query            { return q }
+func (q *eventQuery) refuse(what string) Query {
+	n := *q
+	n.err = errors.New("db: events do not support " + what)
+	return &n
+}
+
+func (q *eventQuery) Project(...string) Query { return q.refuse("Project") }
+func (q *eventQuery) Distinct() Query         { return q.refuse("Distinct") }
+func (q *eventQuery) Ancestor(Key) Query      { return q.refuse("Ancestor") }
+func (q *eventQuery) Start(Cursor) Query      { return q.refuse("Start") }
+func (q *eventQuery) End(Cursor) Query        { return q.refuse("End") }
 
 // After walks in key order.
 func (q *eventQuery) After(id string) Query {
@@ -232,11 +296,15 @@ func (q *eventQuery) rows(ctx context.Context, sel, tail string) ([]map[string]a
 	if err := q.e.table(ctx); err != nil {
 		return nil, err
 	}
-	stmt := `SELECT ` + sel + ` FROM (SELECT id, argMax(data, at) AS data FROM _events WHERE kind = ? GROUP BY id)`
+	inner, args := `kind = ?`, []any{q.kind}
+	if q.org != nil {
+		inner, args = `org = ? AND kind = ?`, []any{*q.org, q.kind}
+	}
+	stmt := `SELECT ` + sel + ` FROM (SELECT id, argMax(data, written) AS data FROM _events WHERE ` + inner + ` GROUP BY id)`
 	if len(q.where) > 0 {
 		stmt += " WHERE " + strings.Join(q.where, " AND ")
 	}
-	return q.e.ds.Query(ctx, stmt+tail, append([]any{q.kind}, q.args...)...)
+	return q.e.ds.Query(ctx, stmt+tail, append(args, q.args...)...)
 }
 
 func (q *eventQuery) GetAll(ctx context.Context, dst any) ([]Key, error) {
@@ -317,4 +385,11 @@ func (q *eventQuery) Avg(ctx context.Context, name string) (float64, int, error)
 }
 
 func (q *eventQuery) Keys(ctx context.Context) ([]Key, error) { return q.GetAll(ctx, nil) }
-func (q *eventQuery) Run(context.Context) Iterator            { return nil }
+func (q *eventQuery) Run(context.Context) Iterator {
+	return failedIterator{errors.New("db: iterate events with After")}
+}
+
+type failedIterator struct{ err error }
+
+func (f failedIterator) Next(any) (Key, error)   { return nil, f.err }
+func (f failedIterator) Cursor() (Cursor, error) { return nil, f.err }

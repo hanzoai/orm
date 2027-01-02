@@ -181,11 +181,28 @@ func (s *Store) Plan(ctx context.Context) ([]Line, error) {
 	return lines, nil
 }
 
-// Run deletes what is over, moves what is idle, and removes files nothing
-// points at. It returns the plan it followed.
+// Run does one pass of the mover: it deletes what is over, once a day; ships
+// what has been held; archives what is idle; and removes files nothing points
+// at.
 func (s *Store) Run(ctx context.Context) ([]Line, error) {
 	for _, kind := range db.Expiring() {
+		ran := s.NewKey("_use", usePrefix+"expired:"+kind, 0, nil)
+		last, err := readAt(func(k db.Key, dst any) error { return s.DB.Get(ctx, k, dst) }, ran)
+		if err != nil {
+			return nil, err
+		}
+		if s.now().Sub(last) < 24*time.Hour {
+			continue
+		}
 		if _, err := s.Expire(ctx, kind); err != nil {
+			return nil, err
+		}
+		if _, err := s.DB.Put(ctx, ran, stamp{At: s.now().Unix()}); err != nil {
+			return nil, err
+		}
+	}
+	for _, kind := range db.Held() {
+		if _, err := s.Ship(ctx, kind); err != nil {
 			return nil, err
 		}
 	}
@@ -207,6 +224,42 @@ func (s *Store) Run(ctx context.Context) ([]Line, error) {
 		}
 	}
 	return lines, nil
+}
+
+// Report says what Run would do now, and changes no record.
+func (s *Store) Report(ctx context.Context) (string, error) {
+	var b strings.Builder
+	for _, kind := range db.Expiring() {
+		over := 0
+		err := s.aged(ctx, kind, func(_ string, raw []byte) error {
+			if db.SpecOf(kind).Dead(raw, s.now()) {
+				over++
+			}
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%s: %d records are over and would be deleted\n", kind, over)
+	}
+	for _, kind := range db.Held() {
+		field, before := s.cutoff(kind)
+		n, err := s.DB.Query(kind).FilterField(field, "<", before).Count(ctx)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%s: %d records would move to the datastore\n", kind, n)
+	}
+	if s.files != nil {
+		lines, err := s.Plan(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, l := range lines {
+			fmt.Fprintln(&b, l)
+		}
+	}
+	return b.String(), nil
 }
 
 // Move archives the records of kind that nobody changed or read for wait, and

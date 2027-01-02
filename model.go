@@ -531,6 +531,11 @@ type Meta struct {
 	Home        ormdb.Home                   // the store that holds the kind
 	Org         string                       // set when idle records may be archived
 	Dead        func([]byte, time.Time) bool // says a record is over
+	Since       string                       // the field MinAge is measured from
+	MinAge      time.Duration
+	Hold        time.Duration // how long a datastore kind stays in SQL
+	OrgColumn   string
+	TimeColumn  string
 
 	parsedDefaults   []parsedDefault
 	serializedFields []serializedField
@@ -582,7 +587,9 @@ func Register[T any](kind string, opts ...Option[T]) {
 		panic(fmt.Sprintf("orm: kind %q already registered by type %v", kind, existing.Type))
 	}
 
-	ormdb.Declare(kind, ormdb.Spec{Home: meta.Home, Org: meta.Org, Keep: meta.Indexes, Dead: meta.Dead})
+	ormdb.Declare(kind, ormdb.Spec{Home: meta.Home, Org: meta.Org, Keep: meta.Indexes,
+		Hold: meta.Hold, OrgColumn: meta.OrgColumn, TimeColumn: meta.TimeColumn,
+		Dead: meta.Dead, Since: meta.Since, MinAge: meta.MinAge})
 
 	nextKind := maps.Clone(curKind)
 	nextKind[kind] = meta

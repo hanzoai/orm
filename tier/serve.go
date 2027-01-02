@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -103,49 +104,75 @@ func (s *Store) Serve(ctx context.Context, lead func(context.Context) bool) erro
 	}
 }
 
+// aged calls fn for the records of kind old enough to be asked whether they are
+// over, resting between pages.
+func (s *Store) aged(ctx context.Context, kind string, fn func(id string, raw []byte) error) error {
+	spec := db.SpecOf(kind)
+	before := s.now().Add(-spec.MinAge).UTC().Format(time.RFC3339)
+	last := ""
+	for {
+		q := s.DB.Query(kind)
+		if spec.Since != "" {
+			q = q.FilterField(spec.Since, "<", before)
+		}
+		w, ok := q.(db.Walker)
+		if !ok {
+			return fmt.Errorf("tier: %s cannot be walked in key order", kind)
+		}
+		var raws []json.RawMessage
+		keys, err := w.After(last).Limit(perFile).GetAll(ctx, &raws)
+		if err != nil || len(keys) == 0 {
+			return err
+		}
+		for i, k := range keys {
+			if err := fn(k.Encode(), raws[i]); err != nil {
+				return err
+			}
+		}
+		last = keys[len(keys)-1].Encode()
+		if err := s.pace(ctx); err != nil {
+			return err
+		}
+	}
+}
+
 // Expire deletes for good the records of kind that its rule says are over, and
-// returns how many.
+// returns how many. Each is asked again in the transaction that deletes it, so
+// one renewed meanwhile stays.
 func (s *Store) Expire(ctx context.Context, kind string) (int, error) {
 	dead := db.SpecOf(kind).Dead
 	if dead == nil {
 		return 0, nil
 	}
-	var ids []string
-	err := s.walk(ctx, kind, func(id string, raw []byte) error {
-		if dead(raw, s.now()) {
-			ids = append(ids, id)
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	purger, ok := s.DB.(db.Purger)
 	n := 0
-	for _, id := range ids {
+	err := s.aged(ctx, kind, func(id string, raw []byte) error {
+		if !dead(raw, s.now()) {
+			return nil
+		}
 		if err := s.pace(ctx); err != nil {
-			return n, err
+			return err
 		}
 		key := s.NewKey(kind, id, 0, nil)
-		var raw json.RawMessage
-		if err := s.DB.Get(ctx, key, &raw); errors.Is(err, db.ErrNoSuchEntity) {
-			continue
-		} else if err != nil {
-			return n, err
+		gone := false
+		err := s.DB.RunInTransaction(ctx, func(tx db.Transaction) error {
+			gone = false
+			var now json.RawMessage
+			if err := tx.GetForUpdate(key, &now); errors.Is(err, db.ErrNoSuchEntity) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if !dead(now, s.now()) {
+				return nil
+			}
+			err := purge(tx, key)
+			gone = err == nil
+			return err
+		}, nil)
+		if gone && err == nil {
+			n++
 		}
-		// It may have been renewed since the walk.
-		if !dead(raw, s.now()) {
-			continue
-		}
-		if ok {
-			err = purger.Purge(ctx, key)
-		} else {
-			err = s.DB.Delete(ctx, key)
-		}
-		if err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
+		return err
+	})
+	return n, err
 }

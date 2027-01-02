@@ -70,3 +70,16 @@ func Maintain(ctx context.Context, db DB, lead func(context.Context) bool) error
 	}
 	return s.Serve(ctx, lead)
 }
+
+// Report is what the mover of db would do now. It changes no record.
+func Report(ctx context.Context, db DB) (string, error) {
+	a, ok := db.(*dbAdapter)
+	if !ok {
+		return "", errors.New("orm: Report needs a database opened by orm")
+	}
+	s, ok := a.db.(*tier.Store)
+	if !ok {
+		return "", errors.New("orm: no kind declares a home or a rule")
+	}
+	return s.Report(ctx)
+}

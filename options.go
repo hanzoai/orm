@@ -57,10 +57,20 @@ func WithCache[T any](cfg CacheConfig) Option[T] {
 	}}
 }
 
-// WithHome declares the store that holds the kind. The default is SQL.
-func WithHome[T any](home ormdb.Home) Option[T] {
+// WithHome declares the store that holds the kind. The default is SQL. A
+// datastore kind with a hold is written to SQL, where transactions see it, and
+// moved to the datastore once that old. Zero writes it to the datastore at once,
+// outside any transaction.
+func WithHome[T any](home ormdb.Home, hold time.Duration) Option[T] {
 	return &optionFunc[T]{fn: func(meta *Meta) {
-		meta.Home = home
+		meta.Home, meta.Hold = home, hold
+	}}
+}
+
+// WithColumns names the organization and time fields of a datastore kind.
+func WithColumns[T any](orgField, timeField string) Option[T] {
+	return &optionFunc[T]{fn: func(meta *Meta) {
+		meta.OrgColumn, meta.TimeColumn = orgField, timeField
 	}}
 }
 
@@ -73,10 +83,12 @@ func WithArchive[T any](orgField string) Option[T] {
 	}}
 }
 
-// WithExpiry says when a record of the kind is over. The mover deletes such
-// records for good; they are not archived.
-func WithExpiry[T any](dead func(record *T, now time.Time) bool) Option[T] {
+// WithExpiry says when a record of the kind is over. Once a day the mover asks
+// about the records whose since field is older than age, and deletes for good
+// those that are over. since should be tagged orm:"index".
+func WithExpiry[T any](since string, age time.Duration, dead func(record *T, now time.Time) bool) Option[T] {
 	return &optionFunc[T]{fn: func(meta *Meta) {
+		meta.Since, meta.MinAge = since, age
 		meta.Dead = func(data []byte, now time.Time) bool {
 			record := new(T)
 			return json.Unmarshal(data, record) == nil && dead(record, now)

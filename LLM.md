@@ -239,14 +239,19 @@ service's SQLite file, KV is `MemoryCache`, blobs are `<name>.blobs/<sha256>`.
 `zap://` returns `ErrNoCluster`; cluster programs pass their stores to `NewPlanner`.
 
 ### Homes, expiry and the archive
-A kind has one home (`db.Home`; KV only caches). Declare with `orm.WithHome`,
-`orm.WithExpiry` (deleted for good) or `orm.WithArchive(orgField)` (idle records
-move to sealed files and return on read). A service calls `orm.SetStores` once
-and every opened DB routes Get, Put and Query itself (`tier.Store`, internal).
-`orm.Maintain(ctx, db, lead)` runs the mover on the lease holder. Events live in
-`db.NewEvents(datastore)`, or `<name>.events.db` beside SQLite; they are not
-transactional. Archive files go to a folder or `orm/s3`. `cmd/drain` moves an
-event kind out of SQL once; it only reports without `-apply`.
+A kind has one home (`db.Home`; KV only caches). A service calls
+`orm.SetStores` once; every opened DB then routes Get, Put and Query
+(`tier.Store`, internal).
+- `orm.WithHome(db.HomeDatastore, hold)`: with a hold, the kind is written to
+  SQL (transactions see SQL only) and the mover ships it after the hold; Get and
+  Query outside a transaction cover both. Without one it is written to the
+  datastore at once and refused in a transaction. `orm.WithColumns(org, time)`.
+- `orm.WithExpiry(column, age, dead)`: checked daily, deleted for good.
+- `orm.WithArchive(orgField)`: idle records move to sealed files (folder or
+  `orm/s3`) and return on read.
+`orm.Maintain(ctx, db, lead)` runs the mover on the lease holder;
+`orm.Report` says what it would do. Events are `db.NewEvents(datastore)`, or
+`<name>.events.db` beside SQLite.
 
 ### Context Propagation
 - All CRUD methods have context variants: `CreateCtx(ctx)`, `UpdateCtx(ctx)`, `DeleteCtx(ctx)`, `PutCtx(ctx)`

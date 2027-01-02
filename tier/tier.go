@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -202,7 +203,11 @@ func (s *Store) Get(ctx context.Context, key db.Key, dst any) error {
 			return err
 		}
 	}
-	return s.DB.Get(ctx, key, dst)
+	err := s.DB.Get(ctx, key, dst)
+	if errors.Is(err, db.ErrNoSuchEntity) && key != nil && held(key.Kind()) && s.events != nil {
+		return s.events.Get(ctx, key, dst)
+	}
+	return err
 }
 
 // GetMulti is Get for several keys.
@@ -221,6 +226,28 @@ func (s *Store) GetMulti(ctx context.Context, keys []db.Key, dst any) error {
 			}
 		}
 	}
+	if len(keys) > 0 && keys[0] != nil && held(keys[0].Kind()) && s.events != nil {
+		// Each key is in one home or the other.
+		v := reflect.ValueOf(dst)
+		if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Slice {
+			return errors.New("tier: dst must be a pointer to a slice")
+		}
+		out := reflect.MakeSlice(v.Elem().Type(), len(keys), len(keys))
+		for i, key := range keys {
+			at := out.Index(i).Addr().Interface()
+			if out.Index(i).Kind() == reflect.Pointer {
+				out.Index(i).Set(reflect.New(out.Index(i).Type().Elem()))
+				at = out.Index(i).Interface()
+			}
+			if err := s.Get(ctx, key, at); errors.Is(err, db.ErrNoSuchEntity) {
+				out.Index(i).SetZero()
+			} else if err != nil {
+				return err
+			}
+		}
+		v.Elem().Set(out)
+		return nil
+	}
 	return s.DB.GetMulti(ctx, keys, dst)
 }
 
@@ -236,6 +263,9 @@ func (s *Store) Index(kind string, paths []string) error {
 func (s *Store) Query(kind string) db.Query {
 	if event(kind) && s.events != nil {
 		return s.events.Query(kind)
+	}
+	if held(kind) && s.events != nil {
+		return s.both(kind)
 	}
 	q := s.DB.Query(kind)
 	if !archived(kind) {
@@ -265,28 +295,31 @@ func (t *transaction) wake(ctx context.Context, key db.Key) error {
 	return err
 }
 
-// A write of an event inside a transaction goes to the datastore at once: it is
-// not undone if the transaction is.
+// A kind written straight to the datastore cannot be written in a transaction:
+// a rollback would not undo it.
 func (t *transaction) Put(key db.Key, src any) (db.Key, error) {
 	if key != nil && event(key.Kind()) {
-		return t.s.Put(t.ctx, key, src)
+		return nil, errInTx
 	}
 	return t.Transaction.Put(key, src)
 }
 
 func (t *transaction) CreateIfAbsent(key db.Key, src any) (bool, error) {
 	if key != nil && event(key.Kind()) {
-		return t.s.CreateIfAbsent(t.ctx, key, src)
+		return false, errInTx
 	}
 	return t.Transaction.CreateIfAbsent(key, src)
 }
 
 func (t *transaction) Delete(key db.Key) error {
 	if key != nil && event(key.Kind()) {
-		return t.s.Delete(t.ctx, key)
+		return errInTx
 	}
 	return t.Transaction.Delete(key)
 }
+
+// Purge removes the row.
+func (t *transaction) Purge(key db.Key) error { return purge(t.Transaction, key) }
 
 func (t *transaction) Get(key db.Key, dst any) error {
 	if key != nil && event(key.Kind()) {
@@ -334,7 +367,13 @@ func kept(kind, field string) bool {
 	return slices.Contains(spec.Keep, field)
 }
 
-func event(kind string) bool { return db.SpecOf(kind).Home == db.HomeDatastore }
+// event reports a kind written straight to the datastore.
+func event(kind string) bool {
+	s := db.SpecOf(kind)
+	return s.Home == db.HomeDatastore && s.Hold == 0
+}
+
+var errInTx = fmt.Errorf("%w: declare a hold to write it in a transaction", db.ErrHome)
 
 // datastore is the event store, or the refusal of a kind that has none.
 func (s *Store) datastore(kind string) (db.DB, error) {
@@ -366,6 +405,12 @@ func (s *Store) CreateIfAbsent(ctx context.Context, key db.Key, src any) (bool, 
 		}
 		return d.CreateIfAbsent(ctx, key, src)
 	}
+	if key != nil && held(key.Kind()) && s.events != nil {
+		var have json.RawMessage
+		if err := s.events.Get(ctx, key, &have); !errors.Is(err, db.ErrNoSuchEntity) {
+			return false, err
+		}
+	}
 	return s.DB.CreateIfAbsent(ctx, key, src)
 }
 
@@ -377,6 +422,14 @@ func (s *Store) Delete(ctx context.Context, key db.Key) error {
 			return err
 		}
 		return d.Delete(ctx, key)
+	}
+	if key != nil && held(key.Kind()) && s.events != nil {
+		var have json.RawMessage
+		if err := s.events.Get(ctx, key, &have); err == nil {
+			return fmt.Errorf("%w: %s has left sql and is only added to", db.ErrHome, key.Kind())
+		} else if !errors.Is(err, db.ErrNoSuchEntity) {
+			return err
+		}
 	}
 	return s.DB.Delete(ctx, key)
 }
