@@ -13,3 +13,5 @@ test:
     run: go build ./... && (cd replicated && go build ./...)
   - name: test
     run: go test -count=1 ./... && (cd replicated && go test -count=1 ./...)
+  - name: bench
+    run: go test -run=^$ -bench='Benchmark(MemoryCache|Coalescer|Hydrate|QueryAndGate|Put_64Writers|BlobCache)' -benchtime=50ms -benchmem . ./hydrate

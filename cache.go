@@ -3,7 +3,10 @@ package orm
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +34,68 @@ type CacheLayer interface {
 	Close() error
 }
 
+// BatchCacheLayer is an optional extension for multi-key batch entity operations.
+type BatchCacheLayer interface {
+	// GetEntities returns all cached entities found for the given ids.
+	GetEntities(ctx context.Context, kind string, ids []string) (map[string][]byte, error)
+
+	// SetEntities caches multiple entities for a kind with a shared TTL.
+	SetEntities(ctx context.Context, kind string, items map[string][]byte, ttl time.Duration) error
+}
+
+// VersionedCacheLayer is an optional extension for monotonic compare-and-swap entity writes.
+type VersionedCacheLayer interface {
+	// SetEntityVersioned writes data only if version is strictly greater than the stored version.
+	// It returns true if the write was applied and false if a newer or equal version already exists.
+	SetEntityVersioned(ctx context.Context, kind, id string, version uint64, data []byte, ttl time.Duration) (bool, error)
+}
+
+var errCoalescedPanic = errors.New("orm: coalesced fetch panicked")
+
+// Coalescer collapses concurrent in-flight fetches for the same key into a single call.
+type Coalescer struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall
+}
+
+type flightCall struct {
+	wg  sync.WaitGroup
+	val []byte
+	err error
+}
+
+// Do executes fn at most once for concurrent callers sharing key and returns the shared result.
+func (g *Coalescer) Do(key string, fn func() ([]byte, error)) ([]byte, error) {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*flightCall)
+	}
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		c.wg.Wait()
+		return c.val, c.err
+	}
+	c := &flightCall{}
+	c.wg.Add(1)
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			c.err = errCoalescedPanic
+		}
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
+
+	c.val, c.err = fn()
+	completed = true
+	return c.val, c.err
+}
+
 // DefaultEntityTTL is the default TTL for cached entities.
 const DefaultEntityTTL = 5 * time.Minute
 
@@ -43,17 +108,17 @@ const CacheKeyPrefix = "orm"
 // EntityCacheKey returns the cache key for an entity.
 func EntityCacheKey(namespace, kind, id string) string {
 	if namespace == "" {
-		return fmt.Sprintf("%s:%s:%s", CacheKeyPrefix, kind, id)
+		return CacheKeyPrefix + ":" + kind + ":" + id
 	}
-	return fmt.Sprintf("%s:%s:%s:%s", CacheKeyPrefix, namespace, kind, id)
+	return CacheKeyPrefix + ":" + namespace + ":" + kind + ":" + id
 }
 
 // QueryCacheKey returns the cache key for a query.
 func QueryCacheKey(namespace, kind, queryHash string) string {
 	if namespace == "" {
-		return fmt.Sprintf("%s:%s:q:%s", CacheKeyPrefix, kind, queryHash)
+		return CacheKeyPrefix + ":" + kind + ":q:" + queryHash
 	}
-	return fmt.Sprintf("%s:%s:%s:q:%s", CacheKeyPrefix, namespace, kind, queryHash)
+	return CacheKeyPrefix + ":" + namespace + ":" + kind + ":q:" + queryHash
 }
 
 // HashQuery produces a deterministic hash of a query for cache keying.
@@ -62,15 +127,27 @@ func HashQuery(queryStr string) string {
 	return fmt.Sprintf("%x", h[:8])
 }
 
+type cacheHolder struct {
+	layer CacheLayer
+}
+
 // global cache layer (nil = caching disabled)
-var globalCache CacheLayer
+var globalCache atomic.Pointer[cacheHolder]
 
 // SetCache sets the global cache layer.
 func SetCache(cache CacheLayer) {
-	globalCache = cache
+	if cache == nil {
+		globalCache.Store(nil)
+		return
+	}
+	globalCache.Store(&cacheHolder{layer: cache})
 }
 
 // GetCache returns the global cache layer (may be nil).
 func GetCache() CacheLayer {
-	return globalCache
+	h := globalCache.Load()
+	if h == nil {
+		return nil
+	}
+	return h.layer
 }
