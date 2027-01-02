@@ -304,6 +304,9 @@ func (db *PostgresDB) deleteSQL() string {
 
 // putArgs marshals src for putSQL.
 func putArgs(key Key, src any) ([]any, error) {
+	if err := Writable(key.Kind()); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return nil, fmt.Errorf("db: failed to marshal entity: %w", err)

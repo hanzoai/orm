@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	ormdb "hanzo.ai/orm/db"
 )
 
 // Model is a generic mixin embedded in every ORM entity.
@@ -526,6 +528,8 @@ type Meta struct {
 	Serialized  map[string]string // JSON field name → underscore field name
 	Indexes     []string          // JSON paths of fields tagged orm:"index"
 	CacheConfig *CacheConfig      // per-model cache settings (nil = use global)
+	Home        ormdb.Home        // the store that holds the kind
+	Org         string            // set when idle records may be archived
 
 	parsedDefaults   []parsedDefault
 	serializedFields []serializedField
@@ -576,6 +580,8 @@ func Register[T any](kind string, opts ...Option[T]) {
 	if existing, ok := curKind[kind]; ok {
 		panic(fmt.Sprintf("orm: kind %q already registered by type %v", kind, existing.Type))
 	}
+
+	ormdb.Declare(kind, ormdb.Spec{Home: meta.Home, Org: meta.Org, Keep: meta.Indexes})
 
 	nextKind := maps.Clone(curKind)
 	nextKind[kind] = meta

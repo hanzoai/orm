@@ -470,6 +470,11 @@ func (z *ZapDB) sqlGet(ctx context.Context, key Key, dst any) error {
 // the statement outright: "column data is of type jsonb but expression is of
 // type text", which is a 500 on every write and no clue as to which word.
 func (z *ZapDB) sqlPut(ctx context.Context, key Key, src any) (Key, error) {
+	if z.cfg.Backend == ZapSQL {
+		if err := Writable(key.Kind()); err != nil {
+			return nil, err
+		}
+	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return nil, err
@@ -505,6 +510,11 @@ func (z *ZapDB) sqlPut(ctx context.Context, key Key, src any) (Key, error) {
 // precondition — keep each kind in its own stringID keyspace — governs it either
 // way. This path is exercised by the env-gated live test, not unit CI.
 func (z *ZapDB) sqlCreateIfAbsent(ctx context.Context, key Key, src any) (bool, error) {
+	if z.cfg.Backend == ZapSQL {
+		if err := Writable(key.Kind()); err != nil {
+			return false, err
+		}
+	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return false, err

@@ -1,5 +1,7 @@
 package orm
 
+import ormdb "hanzo.ai/orm/db"
+
 // Option configures model registration.
 type Option[T any] interface {
 	apply(meta *Meta)
@@ -47,5 +49,21 @@ func WithDefaults[T any](fn func(*T)) Option[T] {
 func WithCache[T any](cfg CacheConfig) Option[T] {
 	return &optionFunc[T]{fn: func(meta *Meta) {
 		meta.CacheConfig = &cfg
+	}}
+}
+
+// WithHome declares the store that holds the kind. The default is SQL.
+func WithHome[T any](home ormdb.Home) Option[T] {
+	return &optionFunc[T]{fn: func(meta *Meta) {
+		meta.Home = home
+	}}
+}
+
+// WithArchive lets an idle record of the kind move to the archive, filed under
+// the organization its orgField names. A kind without it never moves. Fields
+// tagged orm:"index" stay in SQL and still answer queries.
+func WithArchive[T any](orgField string) Option[T] {
+	return &optionFunc[T]{fn: func(meta *Meta) {
+		meta.Org = orgField
 	}}
 }

@@ -371,6 +371,9 @@ func (db *SQLiteDB) Put(ctx context.Context, key Key, src any) (Key, error) {
 	if key == nil {
 		return nil, ErrInvalidKey
 	}
+	if err := Writable(key.Kind()); err != nil {
+		return nil, err
+	}
 
 	data, err := json.Marshal(src)
 	if err != nil {
@@ -499,6 +502,9 @@ func createIfAbsentArgs(key Key, src any) (string, []any, error) {
 	if id == "" {
 		return "", nil, ErrInvalidKey
 	}
+	if err := Writable(key.Kind()); err != nil {
+		return "", nil, err
+	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return "", nil, fmt.Errorf("db: failed to marshal entity: %w", err)
@@ -611,6 +617,9 @@ func (db *SQLiteDB) PutMulti(ctx context.Context, keys []Key, src any) ([]Key, e
 	defer stmt.Close()
 
 	for i, key := range keys {
+		if err := Writable(key.Kind()); err != nil {
+			return nil, err
+		}
 		data, err := json.Marshal(srcVal.Index(i).Interface())
 		if err != nil {
 			return nil, err
@@ -1440,6 +1449,9 @@ func (t *sqliteTransaction) GetForUpdate(key Key, dst any) error {
 }
 
 func (t *sqliteTransaction) Put(key Key, src any) (Key, error) {
+	if err := Writable(key.Kind()); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return nil, err
