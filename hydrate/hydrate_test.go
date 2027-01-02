@@ -447,7 +447,6 @@ func TestGetBatch_ExactRoundTripCounts_100Rows(t *testing.T) {
 	ds := newMemDatastore()
 	blobs := newMemBlobs()
 	blobCache := NewBlobCache(4 << 20)
-	codec := JSONCodec{}
 
 	// 12 unique blobs shared across 100 rows; pre-warm 2 in BlobCache.
 	hashes := make([]string, 12)
@@ -474,11 +473,11 @@ func TestGetBatch_ExactRoundTripCounts_100Rows(t *testing.T) {
 		}
 		sqlStore.seed("actors", rec)
 		if i < 40 {
-			raw, err := codec.Encode(rec)
+			raw, err := Encode(rec)
 			if err != nil {
 				t.Fatalf("encode seed: %v", err)
 			}
-			kv.seed("actors", id, VersionedBytes{Version: rec.Version, Data: raw})
+			kv.seed(kvPrefix+"actors", id, VersionedBytes{Version: rec.Version, Data: raw})
 		}
 		ds.seed("hanzo.actors", Record{
 			ID:        id,
@@ -632,7 +631,6 @@ func TestGetBatch_ConsentBypassesKV(t *testing.T) {
 	ctx := context.Background()
 	kv := newMemKV()
 	sqlStore := newMemSQL()
-	codec := JSONCodec{}
 
 	staleKV := Record{
 		ID:      "consent-1",
@@ -640,11 +638,11 @@ func TestGetBatch_ConsentBypassesKV(t *testing.T) {
 		Version: 1,
 		Fields:  map[string]any{"answer": "yes"},
 	}
-	raw, err := codec.Encode(staleKV)
+	raw, err := Encode(staleKV)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	kv.seed("consent", "consent-1", VersionedBytes{Version: 1, Data: raw})
+	kv.seed(kvPrefix+"consent", "consent-1", VersionedBytes{Version: 1, Data: raw})
 
 	sqlStore.seed("consent", Record{
 		ID:      "consent-1",
@@ -1128,7 +1126,7 @@ func TestPut_Safe4TierOrder(t *testing.T) {
 		wg.Wait()
 
 		sqlVer := sqlStore.versionOf("actors", "hot-record")
-		kvRaw, ok := kv.getRaw("actors", "hot-record")
+		kvRaw, ok := kv.getRaw(kvPrefix+"actors", "hot-record")
 		if !ok {
 			t.Fatalf("expected KV entry for hot-record")
 		}

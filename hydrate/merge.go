@@ -110,15 +110,15 @@ func (s Shape) RequiresDirectSQL() bool {
 // Record is the allocation-light multi-tier entity representation hydrated across
 // KV, SQL, Datastore, and S3.
 type Record struct {
-	ID        string            `json:"id"`
-	Org       string            `json:"org,omitempty"`
-	Version   uint64            `json:"version,omitempty"`
-	Fence     uint64            `json:"fence,omitempty"`
-	Tier      Tier              `json:"tier,omitempty"`
-	Fields    map[string]any    `json:"fields,omitempty"`
-	BlobRefs  map[string]string `json:"blob_refs,omitempty"`
-	Blobs     map[string][]byte `json:"-"`
-	UpdatedAt time.Time         `json:"updated_at,omitempty"`
+	ID        string
+	Org       string
+	Version   uint64
+	Fence     uint64
+	Tier      Tier
+	Fields    map[string]any
+	BlobRefs  map[string]string
+	Blobs     map[string][]byte
+	UpdatedAt time.Time
 }
 
 // Clone returns a copy of r with cloned top-level maps and immutable blob slice headers.

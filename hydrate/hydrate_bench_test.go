@@ -29,7 +29,6 @@ func BenchmarkHydrate_PointRead_KVHit(b *testing.B) {
 	ctx := context.Background()
 	kv := newMemKV()
 	sqlStore := newMemSQL()
-	codec := JSONCodec{}
 
 	rec := Record{
 		ID:        "actor-1",
@@ -38,11 +37,11 @@ func BenchmarkHydrate_PointRead_KVHit(b *testing.B) {
 		Fields:    map[string]any{"name": "Ada", "plan": "enterprise"},
 		UpdatedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
 	}
-	raw, err := codec.Encode(rec)
+	raw, err := Encode(rec)
 	if err != nil {
 		b.Fatal(err)
 	}
-	kv.seed("actors", rec.ID, VersionedBytes{Version: rec.Version, Data: raw})
+	kv.seed(kvPrefix+"actors", rec.ID, VersionedBytes{Version: rec.Version, Data: raw})
 	sqlStore.seed("actors", rec)
 
 	p := NewPlanner(PlannerConfig{KV: kv, SQL: sqlStore})
@@ -55,6 +54,7 @@ func BenchmarkHydrate_PointRead_KVHit(b *testing.B) {
 			b.Fatalf("unexpected result: ok=%v err=%v", ok, err)
 		}
 	}
+	b.ReportMetric(float64(len(raw)), "record_bytes")
 }
 
 func BenchmarkHydrate_PointRead_SQLMiss(b *testing.B) {
@@ -88,7 +88,6 @@ func setup100RowFixture(b *testing.B) (*memKV, *memSQL, *memDatastore, *memBlobs
 	sqlStore := newMemSQL()
 	ds := newMemDatastore()
 	blobs := newMemBlobs()
-	codec := JSONCodec{}
 
 	hashes := make([]string, 10)
 	for i := range hashes {
@@ -110,11 +109,11 @@ func setup100RowFixture(b *testing.B) (*memKV, *memSQL, *memDatastore, *memBlobs
 		}
 		sqlStore.seed("actors", rec)
 		if i < 50 {
-			raw, err := codec.Encode(rec)
+			raw, err := Encode(rec)
 			if err != nil {
 				b.Fatal(err)
 			}
-			kv.seed("actors", id, VersionedBytes{Version: rec.Version, Data: raw})
+			kv.seed(kvPrefix+"actors", id, VersionedBytes{Version: rec.Version, Data: raw})
 		}
 		ds.seed("hanzo.actors", Record{
 			ID:        id,
@@ -130,7 +129,6 @@ func setup100RowFixture(b *testing.B) (*memKV, *memSQL, *memDatastore, *memBlobs
 func BenchmarkHydrate_100Rows_NaiveNPlus1(b *testing.B) {
 	ctx := context.Background()
 	kv, sqlStore, ds, blobs, ids := setup100RowFixture(b)
-	codec := JSONCodec{}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -138,12 +136,12 @@ func BenchmarkHydrate_100Rows_NaiveNPlus1(b *testing.B) {
 		out := make([]Record, 0, len(ids))
 		for _, id := range ids {
 			var rec Record
-			kvHits, err := kv.GetBatch(ctx, "actors", []string{id})
+			kvHits, err := kv.GetBatch(ctx, kvPrefix+"actors", []string{id})
 			if err != nil {
 				b.Fatal(err)
 			}
 			if vb, ok := kvHits[id]; ok {
-				rec, err = codec.Decode(vb.Data)
+				rec, err = Decode(vb.Data)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -317,7 +315,7 @@ func BenchmarkPut_64Writers_VersionedKV(b *testing.B) {
 	b.StopTimer()
 
 	sqlVer := sqlStore.versionOf("actors", "contended-actor")
-	kvRaw, ok := kv.getRaw("actors", "contended-actor")
+	kvRaw, ok := kv.getRaw(kvPrefix+"actors", "contended-actor")
 	if !ok || kvRaw.Version != sqlVer {
 		b.Fatalf("versioned KV mismatch: kv=%d sql=%d", kvRaw.Version, sqlVer)
 	}

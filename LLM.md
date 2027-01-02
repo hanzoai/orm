@@ -230,6 +230,11 @@ gone; the one name is `AdaptSQL`. Close is a no-op on both: the pool is the call
   `db.OpenNamespace` sets it from the namespace whose file it is opening; a
   single-database deployment leaves it empty.
 
+### Hydrate records
+`hydrate/record.go` is the one form of a record outside SQL: a ZAP message with
+sorted, tagged field values. The planner keys KV entries `zap:<kind>`. A field
+of a type without a tag is refused; a new type takes a new tag.
+
 ### Context Propagation
 - All CRUD methods have context variants: `CreateCtx(ctx)`, `UpdateCtx(ctx)`, `DeleteCtx(ctx)`, `PutCtx(ctx)`
 - No-arg methods delegate to `*Ctx(context.Background())`
