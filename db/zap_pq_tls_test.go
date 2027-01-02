@@ -271,7 +271,7 @@ func TestZapPlainSQLAndZT_UnaffectedByEnvZAPTLS(t *testing.T) {
 	t.Setenv("HANZO_ORM_ZAP_PQ", "")
 
 	addr, tlsCfg, err := resolveZapTLSConfig(&ZapConfig{
-		Addr:    "sql://sql-ha.hanzo.svc.cluster.local:9655",
+		Addr:    "sql://127.0.0.1:9999",
 		Backend: ZapSQL,
 	})
 	if err != nil {
@@ -280,11 +280,19 @@ func TestZapPlainSQLAndZT_UnaffectedByEnvZAPTLS(t *testing.T) {
 	if tlsCfg != nil {
 		t.Fatalf("plain sql:// unexpectedly forced TLS config when HANZO_ZAP_TLS_* is set")
 	}
-	if addr != "sql-ha.hanzo.svc.cluster.local:9655" {
-		t.Fatalf("plain sql:// addr = %q, want sql-ha.hanzo.svc.cluster.local:9655", addr)
+	if addr != "127.0.0.1:9999" {
+		t.Fatalf("plain sql:// addr = %q, want 127.0.0.1:9999", addr)
 	}
 
-	// sql://sql-zap.zt:9655 dials cleanly via registered ZTDialFunc without inner TLS.
+	// Kubernetes *.svc.cluster.local addresses MUST fail closed.
+	if _, _, err := resolveZapTLSConfig(&ZapConfig{
+		Addr:    "sql://sql-ha.hanzo.svc.cluster.local:9999",
+		Backend: ZapSQL,
+	}); !errors.Is(err, ErrClusterLocalForbidden) {
+		t.Fatalf("expected ErrClusterLocalForbidden for *.svc.cluster.local, got %v", err)
+	}
+
+	// sql://sql-zap.zt dials cleanly via registered ZTDialFunc without inner TLS.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
@@ -307,19 +315,22 @@ func TestZapPlainSQLAndZT_UnaffectedByEnvZAPTLS(t *testing.T) {
 	})
 
 	zdb, err := NewZapDB(&ZapConfig{
-		Addr:    "sql://sql-zap.zt:9655",
+		Addr:    "sql://sql-zap.zt",
 		Backend: ZapSQL,
 	})
 	if err != nil {
-		t.Fatalf("NewZapDB(sql://sql-zap.zt:9655): %v", err)
+		t.Fatalf("NewZapDB(sql://sql-zap.zt): %v", err)
 	}
 	defer zdb.Close()
+	if zdb.cfg.Addr != "sql-zap.zt:9999" {
+		t.Fatalf("zdb.cfg.Addr = %q, want sql-zap.zt:9999", zdb.cfg.Addr)
+	}
 	if zdb.dialCtx == nil {
-		t.Fatalf("expected non-nil dialCtx for sql://sql-zap.zt:9655")
+		t.Fatalf("expected non-nil dialCtx for sql://sql-zap.zt")
 	}
 	conn, err := zdb.dialCtx(context.Background(), "tcp", zdb.cfg.Addr)
 	if err != nil {
-		t.Fatalf("dial sql://sql-zap.zt:9655 via ZTDialFunc: %v", err)
+		t.Fatalf("dial sql://sql-zap.zt via ZTDialFunc: %v", err)
 	}
 	_ = conn.Close()
 	if dialedSvc != "sql-zap" {

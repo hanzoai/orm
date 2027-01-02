@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -32,7 +31,28 @@ type Blobs interface {
 // HashBytes returns the canonical lowercase SHA-256 hex digest of data.
 func HashBytes(data []byte) string {
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	var buf [64]byte
+	hex.Encode(buf[:], sum[:])
+	return string(buf[:])
+}
+
+func verifySHA256Hex(data []byte, want string) bool {
+	if len(want) != 64 {
+		return false
+	}
+	sum := sha256.Sum256(data)
+	var buf [64]byte
+	hex.Encode(buf[:], sum[:])
+	for i := 0; i < 64; i++ {
+		c := want[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		if buf[i] != c {
+			return false
+		}
+	}
+	return true
 }
 
 // BlobCacheConfig configures a BlobCache instance.
@@ -294,6 +314,23 @@ func (c *BlobCache) FetchBatch(ctx context.Context, store Blobs, hashes []string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(hashes) == 1 {
+		h := hashes[0]
+		if h == "" {
+			return nil, ErrInvalidHash
+		}
+		if data, ok := c.getHit(h); ok {
+			return map[string][]byte{h: data}, nil
+		}
+		if store == nil {
+			return nil, ErrNilBlobStore
+		}
+		data, err := c.fetchOne(ctx, store, h)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{h: data}, nil
+	}
 
 	out := make(map[string][]byte, len(hashes))
 	var misses []string
@@ -437,7 +474,7 @@ func (c *BlobCache) fetchOne(ctx context.Context, store Blobs, hash string) ([]b
 		return nil, err
 	}
 	if c.verifyHash {
-		if !strings.EqualFold(HashBytes(data), hash) {
+		if !verifySHA256Hex(data, hash) {
 			data = nil
 			err = ErrHashMismatch
 			return nil, err

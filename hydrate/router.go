@@ -420,7 +420,7 @@ func (r *Router) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(HashBytes(data), hash) {
+	if !verifySHA256Hex(data, hash) {
 		return nil, ErrHashMismatch
 	}
 	return data, nil

@@ -7,6 +7,8 @@ package datastore
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"sync"
@@ -29,6 +31,8 @@ func TestParseZTAddr(t *testing.T) {
 		{"tcp://datastore.zt:9010?username=hanzo", "datastore", "datastore.zt:9010", true},
 		{"unix:///run/hanzo/datastore.sock", "unix:///run/hanzo/datastore.sock", "/run/hanzo/datastore.sock", true},
 		{"zap+unix:///run/hanzo/datastore.sock?username=hanzo", "unix:///run/hanzo/datastore.sock", "/run/hanzo/datastore.sock", true},
+		{"zap:///run/hanzo/hanzod.zap.sock", "unix:///run/hanzo/hanzod.zap.sock", "/run/hanzo/hanzod.zap.sock", true},
+		{"/run/hanzo/hanzod.zap.sock", "unix:///run/hanzo/hanzod.zap.sock", "/run/hanzo/hanzod.zap.sock", true},
 		{"unix://", "", "unix://", false},
 		{"datastore.hanzo.svc.cluster.local:9010", "", "datastore.hanzo.svc.cluster.local:9010", false},
 		{"127.0.0.1:9000", "", "127.0.0.1:9000", false},
@@ -108,14 +112,39 @@ func TestUDSDialContext(t *testing.T) {
 		}
 	}()
 
-	svc, addr, ok := parseZTAddr("unix://" + sock)
-	if !ok || addr != sock {
-		t.Fatalf("parseZTAddr(unix) = (%q, %q, %v), want (_, %q, true)", svc, addr, ok, sock)
+	for _, raw := range []string{"unix://" + sock, "zap://" + sock} {
+		svc, addr, ok := parseZTAddr(raw)
+		if !ok || addr != sock {
+			t.Fatalf("parseZTAddr(%q) = (%q, %q, %v), want (_, %q, true)", raw, svc, addr, ok, sock)
+		}
+		dial := ztDialContext(svc)
+		conn, err := dial(context.Background(), addr)
+		if err != nil {
+			t.Fatalf("dial via UDS (%q): %v", raw, err)
+		}
+		_ = conn.Close()
 	}
-	dial := ztDialContext(svc)
-	conn, err := dial(context.Background(), addr)
-	if err != nil {
-		t.Fatalf("dial via UDS: %v", err)
+}
+
+func TestClusterLocalAddrRejected(t *testing.T) {
+	for _, raw := range []string{
+		"datastore.hanzo.svc.cluster.local:9999",
+		"zap://datastore.hanzo.svc.cluster.local",
+		"tcp://datastore.hanzo.svc.cluster.local:9010",
+	} {
+		if !isClusterLocalAddr(raw) {
+			t.Errorf("isClusterLocalAddr(%q) = false, want true", raw)
+		}
+		c := Open(Config{Addr: raw, Log: slog.New(slog.DiscardHandler)})
+		if c.Ready() {
+			t.Errorf("Open(%q) unexpectedly ready", raw)
+		}
+		if err := c.Wait(context.Background()); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("Open(%q).Wait() = %v, want ErrUnavailable", raw, err)
+		}
+		if _, err := c.dial(); !errors.Is(err, ErrClusterLocalForbidden) {
+			t.Errorf("Open(%q).dial() = %v, want ErrClusterLocalForbidden", raw, err)
+		}
+		_ = c.Close()
 	}
-	_ = conn.Close()
 }

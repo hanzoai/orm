@@ -57,7 +57,11 @@ func acquireBuilder(driver string) *Builder {
 
 func releaseBuilder(b *Builder) {
 	clear(b.args)
-	b.args = b.args[:0]
+	if cap(b.args) > 64 {
+		b.args = make([]any, 0, 8)
+	} else {
+		b.args = b.args[:0]
+	}
 	b.pcount = 0
 	if b.buf.Cap() > 4096 {
 		b.buf = strings.Builder{}

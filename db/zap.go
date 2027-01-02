@@ -24,43 +24,43 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+// DefaultZAPPort is the unified Pure-PQ mTLS 1.3 ZAP network port.
+const DefaultZAPPort = 9999
 
 // ZapBackend selects which ZAP-native backend to connect to.
 type ZapBackend int
 
 const (
-	// ZapSQL connects to hanzo/sql, the relational transactional backend, on
-	// port 9651.
+	// ZapSQL connects to hanzo/sql over native Pure-PQ ZAP (:9999 or UDS).
 	ZapSQL ZapBackend = iota
-	// ZapDocumentDB connects to hanzo/documentdb on port 9654. It serves
-	// document semantics over relational storage, for clients that model data
-	// as documents; the rows live in hanzo/sql.
+	// ZapDocumentDB connects to hanzo/documentdb over native Pure-PQ ZAP (:9999 or UDS).
 	ZapDocumentDB
-	// ZapKV connects to hanzo/kv, the key-value cache and session backend, on
-	// port 9653.
+	// ZapKV connects to hanzo/kv over native Pure-PQ ZAP (:9999 or UDS).
 	ZapKV
-	// ZapDatastore connects to hanzo/datastore, the columnar analytics
-	// backend, on port 9655.
+	// ZapDatastore connects to hanzo/datastore over native Pure-PQ ZAP (:9999 or UDS).
 	ZapDatastore
 )
 
-// DefaultPorts for each ZAP-native backend.
+// DefaultPorts maps every ZAP-native backend to the unified Pure-PQ ZAP port (9999).
 var DefaultPorts = map[ZapBackend]int{
-	ZapSQL:        9651,
-	ZapKV:         9653,
-	ZapDocumentDB: 9654,
-	ZapDatastore:  9655,
+	ZapSQL:        DefaultZAPPort,
+	ZapKV:         DefaultZAPPort,
+	ZapDocumentDB: DefaultZAPPort,
+	ZapDatastore:  DefaultZAPPort,
 }
 
 // ZapConfig configures a ZAP database connection.
 type ZapConfig struct {
-	// Addr is the backend address (e.g., "localhost:9651").
-	// If empty, uses DefaultPorts[Backend] on localhost.
+	// Addr is the backend address (e.g., "zap://sql.zt", "zap:///run/hanzo/hanzod.zap.sock",
+	// or "localhost:9999"). If empty, defaults to localhost:9999.
 	Addr string
 
 	// Backend selects which ZAP-native backend to connect to.
@@ -112,8 +112,7 @@ type ZapDB struct {
 	transport *zapTransport
 	dialCtx   func(ctx context.Context, network, addr string) (net.Conn, error)
 	cfg       ZapConfig
-	mu        sync.RWMutex
-	closed    bool
+	closed    atomic.Bool
 	tenantID  string
 	// inTx marks the handle a SQL transaction runs on (zap_tx.go): its one
 	// connection holds the transaction, so every statement through it is part
@@ -137,7 +136,7 @@ func NewZapDB(cfg *ZapConfig) (*ZapDB, error) {
 		if !ok {
 			return nil, errors.New("db: zap addr required")
 		}
-		cfg.Addr = fmt.Sprintf("localhost:%d", port)
+		cfg.Addr = "localhost:" + strconv.Itoa(port)
 	}
 	if cfg.Collection == "" {
 		switch cfg.Backend {
@@ -246,10 +245,7 @@ func (z *ZapDB) callOnce(ctx context.Context, path string, body []byte) (uint32,
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
-	z.mu.RLock()
-	closed := z.closed
-	z.mu.RUnlock()
-	if closed {
+	if z.closed.Load() {
 		return 0, nil, errZapClosed
 	}
 
@@ -401,7 +397,7 @@ func (z *ZapDB) PutVector(ctx context.Context, kind string, id string, vector []
 func (z *ZapDB) NewKey(kind string, stringID string, intID int64, parent Key) Key {
 	id := stringID
 	if id == "" && intID != 0 {
-		id = fmt.Sprintf("%d", intID)
+		id = strconv.FormatInt(intID, 10)
 	}
 	return &zapKey{kind: kind, stringID: id, intID: intID, parent: parent}
 }
@@ -431,22 +427,38 @@ func (z *ZapDB) RunInTransaction(ctx context.Context, fn func(tx Transaction) er
 }
 
 func (z *ZapDB) Close() error {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	if z.closed {
+	if z.closed.Swap(true) {
 		return nil
 	}
-	z.closed = true
 	_ = z.transport.Close()
 	return nil
+}
+
+type zapSQLReq struct {
+	SQL  string `json:"sql"`
+	Args []any  `json:"args,omitempty"`
+}
+
+type zapKVGetReq struct {
+	Key string `json:"key"`
+}
+
+type zapKVSetReq struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type zapKVCmdReq struct {
+	Cmd  string   `json:"cmd"`
+	Args []string `json:"args"`
 }
 
 // --- SQL backend ---
 
 func (z *ZapDB) sqlGet(ctx context.Context, key Key, dst any) error {
-	body, _ := json.Marshal(map[string]any{
-		"sql":  fmt.Sprintf("SELECT data FROM %s WHERE id = $1 AND kind = $2 AND deleted = false%s", z.cfg.Collection, forUpdate(ctx)),
-		"args": []any{key.StringID(), key.Kind()},
+	body, _ := json.Marshal(zapSQLReq{
+		SQL:  "SELECT data FROM " + z.cfg.Collection + " WHERE id = $1 AND kind = $2 AND deleted = false" + forUpdate(ctx),
+		Args: []any{key.StringID(), key.Kind()},
 	})
 	status, resp, err := z.call(ctx, "/query", body)
 	if err != nil {
@@ -475,13 +487,13 @@ func (z *ZapDB) sqlPut(ctx context.Context, key Key, src any) (Key, error) {
 		return nil, err
 	}
 	now := timeNow().Format(time.RFC3339)
-	body, _ := json.Marshal(map[string]any{
-		"sql": fmt.Sprintf(`INSERT INTO %s (id, kind, data, created_at, updated_at, deleted)
-			VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, false)
-			ON CONFLICT (id) DO UPDATE SET data = $3::jsonb, updated_at = $5::timestamptz,
-				deleted = CASE WHEN %s.kind = $2 THEN false ELSE %s.deleted END`,
-			z.cfg.Collection, z.cfg.Collection, z.cfg.Collection),
-		"args": []any{key.StringID(), key.Kind(), string(data), now, now},
+	col := z.cfg.Collection
+	body, _ := json.Marshal(zapSQLReq{
+		SQL: "INSERT INTO " + col + " (id, kind, data, created_at, updated_at, deleted) " +
+			"VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, false) " +
+			"ON CONFLICT (id) DO UPDATE SET data = $3::jsonb, updated_at = $5::timestamptz, " +
+			"deleted = CASE WHEN " + col + ".kind = $2 THEN false ELSE " + col + ".deleted END",
+		Args: []any{key.StringID(), key.Kind(), string(data), now, now},
 	})
 	status, resp, err := z.call(ctx, "/exec", body)
 	if err != nil {
@@ -510,14 +522,15 @@ func (z *ZapDB) sqlCreateIfAbsent(ctx context.Context, key Key, src any) (bool, 
 		return false, err
 	}
 	now := timeNow().Format(time.RFC3339)
-	body, _ := json.Marshal(map[string]any{
-		"sql": fmt.Sprintf(`INSERT INTO %s (id, kind, data, created_at, updated_at, deleted)
-			VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, false)
-			ON CONFLICT (id) DO UPDATE SET
-				data = $3::jsonb, updated_at = $5::timestamptz, deleted = false
-			WHERE %s.deleted = true AND %s.kind = $2
-			RETURNING id`, z.cfg.Collection, z.cfg.Collection, z.cfg.Collection),
-		"args": []any{key.StringID(), key.Kind(), string(data), now, now},
+	col := z.cfg.Collection
+	body, _ := json.Marshal(zapSQLReq{
+		SQL: "INSERT INTO " + col + " (id, kind, data, created_at, updated_at, deleted) " +
+			"VALUES ($1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, false) " +
+			"ON CONFLICT (id) DO UPDATE SET " +
+			"data = $3::jsonb, updated_at = $5::timestamptz, deleted = false " +
+			"WHERE " + col + ".deleted = true AND " + col + ".kind = $2 " +
+			"RETURNING id",
+		Args: []any{key.StringID(), key.Kind(), string(data), now, now},
 	})
 	status, resp, retried, err := z.exchange(ctx, "/query", body, !z.inTx)
 	if err != nil {
@@ -554,7 +567,7 @@ func sameJSON(a, b []byte) bool {
 // created signal for INSERT ... ON CONFLICT ... RETURNING. It reuses the row-array
 // envelope sqlGet decodes; an undecodable reply is an error, never a created win.
 func zapRowsReturned(resp []byte) (bool, error) {
-	var rows []map[string]any
+	var rows []json.RawMessage
 	if err := json.Unmarshal(resp, &rows); err != nil {
 		return false, fmt.Errorf("db: zap create-if-absent: decode reply: %w", err)
 	}
@@ -562,9 +575,9 @@ func zapRowsReturned(resp []byte) (bool, error) {
 }
 
 func (z *ZapDB) sqlDelete(ctx context.Context, key Key) error {
-	body, _ := json.Marshal(map[string]any{
-		"sql":  fmt.Sprintf("UPDATE %s SET deleted = true, updated_at = $1::timestamptz WHERE id = $2 AND kind = $3", z.cfg.Collection),
-		"args": []any{timeNow().Format(time.RFC3339), key.StringID(), key.Kind()},
+	body, _ := json.Marshal(zapSQLReq{
+		SQL:  "UPDATE " + z.cfg.Collection + " SET deleted = true, updated_at = $1::timestamptz WHERE id = $2 AND kind = $3",
+		Args: []any{timeNow().Format(time.RFC3339), key.StringID(), key.Kind()},
 	})
 	status, resp, err := z.call(ctx, "/exec", body)
 	if err != nil {
@@ -687,8 +700,8 @@ func (z *ZapDB) docDelete(ctx context.Context, key Key) error {
 // --- KV backend ---
 
 func (z *ZapDB) kvGet(ctx context.Context, key Key, dst any) error {
-	kvKey := fmt.Sprintf("%s:%s:%s", z.cfg.Collection, key.Kind(), key.StringID())
-	body, _ := json.Marshal(map[string]any{"key": kvKey})
+	kvKey := z.cfg.Collection + ":" + key.Kind() + ":" + key.StringID()
+	body, _ := json.Marshal(zapKVGetReq{Key: kvKey})
 	status, resp, err := z.call(ctx, "/get", body)
 	if err != nil {
 		return err
@@ -701,10 +714,10 @@ func (z *ZapDB) kvGet(ctx context.Context, key Key, dst any) error {
 
 func (z *ZapDB) kvPut(ctx context.Context, key Key, src any) (Key, error) {
 	data, _ := json.Marshal(src)
-	kvKey := fmt.Sprintf("%s:%s:%s", z.cfg.Collection, key.Kind(), key.StringID())
-	body, _ := json.Marshal(map[string]any{
-		"key":   kvKey,
-		"value": string(data),
+	kvKey := z.cfg.Collection + ":" + key.Kind() + ":" + key.StringID()
+	body, _ := json.Marshal(zapKVSetReq{
+		Key:   kvKey,
+		Value: string(data),
 	})
 	_, _, err := z.call(ctx, "/set", body)
 	if err != nil {
@@ -720,10 +733,10 @@ func (z *ZapDB) kvPut(ctx context.Context, key Key, src any) (Key, error) {
 // suppressed it; any other reply is an error, never a created win.
 func (z *ZapDB) kvCreateIfAbsent(ctx context.Context, key Key, src any) (bool, error) {
 	data, _ := json.Marshal(src)
-	kvKey := fmt.Sprintf("%s:%s:%s", z.cfg.Collection, key.Kind(), key.StringID())
-	body, _ := json.Marshal(map[string]any{
-		"cmd":  "SET",
-		"args": []string{kvKey, string(data), "NX"},
+	kvKey := z.cfg.Collection + ":" + key.Kind() + ":" + key.StringID()
+	body, _ := json.Marshal(zapKVCmdReq{
+		Cmd:  "SET",
+		Args: []string{kvKey, string(data), "NX"},
 	})
 	status, resp, err := z.call(ctx, "/cmd", body)
 	if err != nil {
@@ -743,10 +756,10 @@ func (z *ZapDB) kvCreateIfAbsent(ctx context.Context, key Key, src any) (bool, e
 }
 
 func (z *ZapDB) kvDelete(ctx context.Context, key Key) error {
-	kvKey := fmt.Sprintf("%s:%s:%s", z.cfg.Collection, key.Kind(), key.StringID())
-	body, _ := json.Marshal(map[string]any{
-		"cmd":  "DEL",
-		"args": []string{kvKey},
+	kvKey := z.cfg.Collection + ":" + key.Kind() + ":" + key.StringID()
+	body, _ := json.Marshal(zapKVCmdReq{
+		Cmd:  "DEL",
+		Args: []string{kvKey},
 	})
 	_, _, err := z.call(ctx, "/cmd", body)
 	return err
@@ -755,19 +768,20 @@ func (z *ZapDB) kvDelete(ctx context.Context, key Key) error {
 // --- Helpers ---
 
 func (z *ZapDB) unmarshalSQLRows(resp []byte, dst any) error {
-	var rows []map[string]any
-	if err := json.Unmarshal(resp, &rows); err != nil {
+	var rawRows []json.RawMessage
+	if err := json.Unmarshal(resp, &rawRows); err != nil {
 		return json.Unmarshal(resp, dst)
 	}
-	if len(rows) == 0 {
+	if len(rawRows) == 0 {
 		return ErrNoSuchEntity
 	}
-	if data, ok := rows[0]["data"]; ok {
-		b, _ := json.Marshal(data)
-		return json.Unmarshal(b, dst)
+	var env struct {
+		Data json.RawMessage `json:"data"`
 	}
-	b, _ := json.Marshal(rows[0])
-	return json.Unmarshal(b, dst)
+	if err := json.Unmarshal(rawRows[0], &env); err == nil && len(env.Data) > 0 {
+		return json.Unmarshal(env.Data, dst)
+	}
+	return json.Unmarshal(rawRows[0], dst)
 }
 
 func (z *ZapDB) unmarshalDocResult(resp []byte, dst any) error {
@@ -802,7 +816,7 @@ func (k *zapKey) Encode() string {
 	if k.stringID != "" {
 		return k.stringID
 	}
-	return fmt.Sprintf("%d", k.intID)
+	return strconv.FormatInt(k.intID, 10)
 }
 
 func (k *zapKey) Equal(other Key) bool {
@@ -906,7 +920,7 @@ func (q *zapQuery) Count(ctx context.Context) (int, error) {
 	defer cancel()
 
 	sql, args := q.buildSQL("COUNT(*) as count")
-	body, _ := json.Marshal(map[string]any{"sql": sql, "args": args})
+	body, _ := json.Marshal(zapSQLReq{SQL: sql, Args: args})
 	status, resp, err := q.db.call(ctx, "/query", body)
 	if err != nil {
 		return 0, err
@@ -914,19 +928,16 @@ func (q *zapQuery) Count(ctx context.Context) (int, error) {
 	if status != 200 {
 		return 0, q.db.sqlError("count", status, resp)
 	}
-	var rows []map[string]any
+	var rows []struct {
+		Count float64 `json:"count"`
+	}
 	if err := json.Unmarshal(resp, &rows); err != nil {
 		return 0, fmt.Errorf("db: zap sql count: decode reply: %w", err)
 	}
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	if cnt, ok := rows[0]["count"]; ok {
-		if v, ok := cnt.(float64); ok {
-			return int(v), nil
-		}
-	}
-	return 0, nil
+	return int(rows[0].Count), nil
 }
 
 // zapRows is the select list that returns entities rather than a reduction.
@@ -957,9 +968,8 @@ func (q *zapQuery) reduce(ctx context.Context, field string) (float64, int, erro
 	defer cancel()
 
 	expr := jsonField(field)
-	sql, args := q.buildSQL(fmt.Sprintf(
-		"COALESCE(SUM((%s)::double precision), 0) as total, COUNT(%s) as n", expr, expr))
-	body, _ := json.Marshal(map[string]any{"sql": sql, "args": args})
+	sql, args := q.buildSQL("COALESCE(SUM((" + expr + ")::double precision), 0) as total, COUNT(" + expr + ") as n")
+	body, _ := json.Marshal(zapSQLReq{SQL: sql, Args: args})
 	status, resp, err := q.db.call(ctx, "/query", body)
 	if err != nil {
 		return 0, 0, err
@@ -967,16 +977,17 @@ func (q *zapQuery) reduce(ctx context.Context, field string) (float64, int, erro
 	if status != 200 {
 		return 0, 0, q.db.sqlError("reduce", status, resp)
 	}
-	var rows []map[string]any
+	var rows []struct {
+		Total float64 `json:"total"`
+		N     float64 `json:"n"`
+	}
 	if err := json.Unmarshal(resp, &rows); err != nil {
 		return 0, 0, fmt.Errorf("db: zap sql reduce: decode reply: %w", err)
 	}
 	if len(rows) == 0 {
 		return 0, 0, nil
 	}
-	total, _ := rows[0]["total"].(float64)
-	n, _ := rows[0]["n"].(float64)
-	return total, int(n), nil
+	return rows[0].Total, int(rows[0].N), nil
 }
 
 func (q *zapQuery) Keys(ctx context.Context) ([]Key, error) { return q.GetAll(ctx, nil) }
@@ -999,10 +1010,10 @@ func (q *zapQuery) Run(ctx context.Context) Iterator        { return nil }
 // 9 after 10, and wants a projection this query language cannot yet name.
 func jsonField(path string) string {
 	name := ToJSONFieldName(path)
-	if !strings.Contains(name, ".") {
-		return fmt.Sprintf("data->>'%s'", name)
+	if strings.IndexByte(name, '.') < 0 {
+		return "data->>'" + name + "'"
 	}
-	return fmt.Sprintf("data#>>'{%s}'", strings.ReplaceAll(name, ".", ","))
+	return "data#>>'{" + strings.ReplaceAll(name, ".", ",") + "}'"
 }
 
 // drivingFilter is the filter whose index a statement over an indexed kind uses,
@@ -1031,20 +1042,23 @@ func numeric(value any) bool {
 	return false
 }
 
-// compare is one condition: a field, an operator, and the argument at idx.
-//
-// A number is compared as a number. As text, '9' is greater than '10', so a
-// range filter on a price or a count would answer with the wrong rows rather
-// than with an error.
-func compare(path, op string, value any, idx int) string {
-	switch value.(type) {
-	case int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
-		float32, float64:
-		return fmt.Sprintf("(%s)::double precision %s $%d::double precision", jsonField(path), op, idx)
-	default:
-		return fmt.Sprintf("%s %s $%d", jsonField(path), op, idx)
+func writeCompare(b *strings.Builder, path, op string, value any, idx int) {
+	var tmp [20]byte
+	if numeric(value) {
+		b.WriteByte('(')
+		b.WriteString(jsonField(path))
+		b.WriteString(")::double precision ")
+		b.WriteString(op)
+		b.WriteString(" $")
+		b.Write(strconv.AppendInt(tmp[:0], int64(idx), 10))
+		b.WriteString("::double precision")
+		return
 	}
+	b.WriteString(jsonField(path))
+	b.WriteByte(' ')
+	b.WriteString(op)
+	b.WriteString(" $")
+	b.Write(strconv.AppendInt(tmp[:0], int64(idx), 10))
 }
 
 // The kind is written as a literal, not bound: an index on one of the kind's fields
@@ -1053,30 +1067,46 @@ func compare(path, op string, value any, idx int) string {
 func (q *zapQuery) buildSQL(sel string) (string, []any) {
 	table := q.db.cfg.Collection
 	var args []any
+	if len(q.filters) > 0 || (q.after != nil && *q.after != "") {
+		args = make([]any, 0, len(q.filters)+1)
+	}
 	idx := 1
 
 	var sql strings.Builder
-	sql.WriteString(fmt.Sprintf("SELECT %s FROM %s WHERE %s", sel, table, pgKindClause(q.kind)))
+	sql.Grow(64 + len(sel) + len(table) + len(q.kind) + len(q.filters)*32)
+	sql.WriteString("SELECT ")
+	sql.WriteString(sel)
+	sql.WriteString(" FROM ")
+	sql.WriteString(table)
+	sql.WriteString(" WHERE ")
+	sql.WriteString(pgKindClause(q.kind))
 
+	var numBuf [20]byte
 	drive := q.drivingFilter()
 	for i, f := range q.filters {
 		op := NormalizeOp(f.op)
 		if f.value == nil {
-			sql.WriteString(" AND " + absence(jsonField(f.field), op))
+			sql.WriteString(" AND ")
+			sql.WriteString(absence(jsonField(f.field), op))
 			continue
 		}
+		sql.WriteString(" AND ")
 		if i != drive && op == "=" && !numeric(f.value) && q.db.indexedPath(q.kind, f.field) {
 			// An indexed field that does not drive this statement: written so that
 			// no index serves it, and the one that drives is used.
-			sql.WriteString(fmt.Sprintf(" AND (%s || '') = $%d", jsonField(f.field), idx))
+			sql.WriteByte('(')
+			sql.WriteString(jsonField(f.field))
+			sql.WriteString(" || '') = $")
+			sql.Write(strconv.AppendInt(numBuf[:0], int64(idx), 10))
 		} else {
-			sql.WriteString(" AND " + compare(f.field, op, f.value, idx))
+			writeCompare(&sql, f.field, op, f.value, idx)
 		}
 		args = append(args, f.value)
 		idx++
 	}
 	if q.after != nil && *q.after != "" {
-		sql.WriteString(fmt.Sprintf(" AND id > $%d", idx))
+		sql.WriteString(" AND id > $")
+		sql.Write(strconv.AppendInt(numBuf[:0], int64(idx), 10))
 		args = append(args, *q.after)
 		idx++
 	}
@@ -1090,17 +1120,21 @@ func (q *zapQuery) buildSQL(sel string) (string, []any) {
 			if desc {
 				field = field[1:]
 			}
-			dir := "ASC"
+			sql.WriteString(" ORDER BY ")
+			sql.WriteString(jsonField(field))
 			if desc {
-				dir = "DESC"
+				sql.WriteString(" DESC")
+			} else {
+				sql.WriteString(" ASC")
 			}
-			sql.WriteString(fmt.Sprintf(" ORDER BY %s %s", jsonField(field), dir))
 		}
 		if q.limit > 0 {
-			sql.WriteString(fmt.Sprintf(" LIMIT %d", q.limit))
+			sql.WriteString(" LIMIT ")
+			sql.Write(strconv.AppendInt(numBuf[:0], int64(q.limit), 10))
 		}
 		if q.offset > 0 {
-			sql.WriteString(fmt.Sprintf(" OFFSET %d", q.offset))
+			sql.WriteString(" OFFSET ")
+			sql.Write(strconv.AppendInt(numBuf[:0], int64(q.offset), 10))
 		}
 	}
 	return sql.String(), args
@@ -1108,7 +1142,7 @@ func (q *zapQuery) buildSQL(sel string) (string, []any) {
 
 func (q *zapQuery) sqlGetAll(ctx context.Context, dst any) ([]Key, error) {
 	sql, args := q.buildSQL(zapRows)
-	body, _ := json.Marshal(map[string]any{"sql": sql, "args": args})
+	body, _ := json.Marshal(zapSQLReq{SQL: sql, Args: args})
 	status, resp, err := q.db.call(ctx, "/query", body)
 	if err != nil {
 		return nil, err
@@ -1117,27 +1151,40 @@ func (q *zapQuery) sqlGetAll(ctx context.Context, dst any) ([]Key, error) {
 		return nil, q.db.sqlError("query", status, resp)
 	}
 
-	var rows []map[string]any
+	var rows []struct {
+		ID   string          `json:"id"`
+		Data json.RawMessage `json:"data"`
+	}
 	if err := json.Unmarshal(resp, &rows); err != nil {
 		return nil, fmt.Errorf("db: zap sql query: decode reply: %w", err)
 	}
 
-	keys := make([]Key, 0, len(rows))
-	for _, row := range rows {
-		id, _ := row["id"].(string)
-		keys = append(keys, &zapKey{kind: q.kind, stringID: id})
+	keys := make([]Key, len(rows))
+	for i := range rows {
+		keys[i] = &zapKey{kind: q.kind, stringID: rows[i].ID}
 	}
 
 	if dst != nil && len(rows) > 0 {
-		var dataList []json.RawMessage
-		for _, row := range rows {
-			if data, ok := row["data"]; ok {
-				b, _ := json.Marshal(data)
-				dataList = append(dataList, b)
-			}
+		totalLen := 2 + len(rows)
+		for i := range rows {
+			totalLen += len(rows[i].Data)
 		}
-		combined, _ := json.Marshal(dataList)
-		if err := json.Unmarshal(combined, dst); err != nil {
+		var buf bytes.Buffer
+		buf.Grow(totalLen)
+		buf.WriteByte('[')
+		wrote := 0
+		for i := range rows {
+			if len(rows[i].Data) == 0 {
+				continue
+			}
+			if wrote > 0 {
+				buf.WriteByte(',')
+			}
+			buf.Write(rows[i].Data)
+			wrote++
+		}
+		buf.WriteByte(']')
+		if err := json.Unmarshal(buf.Bytes(), dst); err != nil {
 			return nil, fmt.Errorf("db: zap sql query: decode into %T: %w", dst, err)
 		}
 	}
@@ -1150,20 +1197,20 @@ func (q *zapQuery) docGetAll(ctx context.Context, dst any) ([]Key, error) {
 	}
 	filter := map[string]any{"kind": q.kind, "deleted": false}
 	for _, f := range q.filters {
-		jsonField := ToJSONFieldName(f.field)
+		jf := ToJSONFieldName(f.field)
 		switch f.op {
 		case "=", "==":
-			filter[jsonField] = f.value
+			filter[jf] = f.value
 		case ">":
-			filter[jsonField] = map[string]any{"$gt": f.value}
+			filter[jf] = map[string]any{"$gt": f.value}
 		case ">=":
-			filter[jsonField] = map[string]any{"$gte": f.value}
+			filter[jf] = map[string]any{"$gte": f.value}
 		case "<":
-			filter[jsonField] = map[string]any{"$lt": f.value}
+			filter[jf] = map[string]any{"$lt": f.value}
 		case "<=":
-			filter[jsonField] = map[string]any{"$lte": f.value}
+			filter[jf] = map[string]any{"$lte": f.value}
 		case "!=":
-			filter[jsonField] = map[string]any{"$ne": f.value}
+			filter[jf] = map[string]any{"$ne": f.value}
 		}
 	}
 	args := map[string]any{"collection": q.db.cfg.Collection, "filter": filter}
@@ -1180,16 +1227,30 @@ func (q *zapQuery) docGetAll(ctx context.Context, dst any) ([]Key, error) {
 	}
 	json.Unmarshal(resp, &result)
 
-	keys := make([]Key, 0, len(result.Documents))
-	for _, doc := range result.Documents {
-		var m map[string]any
+	keys := make([]Key, len(result.Documents))
+	for i, doc := range result.Documents {
+		var m struct {
+			ID string `json:"_id"`
+		}
 		json.Unmarshal(doc, &m)
-		id, _ := m["_id"].(string)
-		keys = append(keys, &zapKey{kind: q.kind, stringID: id})
+		keys[i] = &zapKey{kind: q.kind, stringID: m.ID}
 	}
 	if dst != nil && len(result.Documents) > 0 {
-		combined, _ := json.Marshal(result.Documents)
-		json.Unmarshal(combined, dst)
+		totalLen := 2 + len(result.Documents)
+		for _, doc := range result.Documents {
+			totalLen += len(doc)
+		}
+		var buf bytes.Buffer
+		buf.Grow(totalLen)
+		buf.WriteByte('[')
+		for i, doc := range result.Documents {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			buf.Write(doc)
+		}
+		buf.WriteByte(']')
+		json.Unmarshal(buf.Bytes(), dst)
 	}
 	return keys, nil
 }

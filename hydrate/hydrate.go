@@ -171,16 +171,108 @@ func (p *Planner) WaitAsync() {
 	p.asyncWG.Wait()
 }
 
-// Get hydrates a single record by ID using GetBatch.
+// Get hydrates a single record by ID without batch dedup/map overhead.
 func (p *Planner) Get(ctx context.Context, kind string, shape Shape, id string, opts ReadOpts) (Record, bool, error) {
 	if id == "" {
 		return Record{}, false, nil
 	}
-	recs, err := p.GetBatch(ctx, kind, shape, []string{id}, opts)
-	if err != nil || len(recs) == 0 {
+	if err := ctx.Err(); err != nil {
 		return Record{}, false, err
 	}
-	return recs[0], true, nil
+
+	idArr := [1]string{id}
+	bypassKV := opts.StrongConsistency || shape.RequiresDirectSQL()
+
+	var (
+		rec   Record
+		found bool
+	)
+	if p.kv != nil && !bypassKV {
+		kvHits, err := p.kv.GetBatch(ctx, kind, idArr[:])
+		if err != nil {
+			return Record{}, false, err
+		}
+		if vb, ok := kvHits[id]; ok && len(vb.Data) > 0 {
+			if dec, decErr := p.codec.Decode(vb.Data); decErr == nil {
+				if dec.ID == "" {
+					dec.ID = id
+				}
+				if vb.Version > dec.Version {
+					dec.Version = vb.Version
+				}
+				if vb.Fence > dec.Fence {
+					dec.Fence = vb.Fence
+				}
+				dec.Tier = TierKV
+				rec = dec
+				found = true
+			}
+		}
+	}
+
+	if !found && p.sql != nil {
+		sqlHits, err := p.sql.GetBatch(ctx, kind, idArr[:])
+		if err != nil {
+			return Record{}, false, err
+		}
+		if sqlRec, ok := sqlHits[id]; ok {
+			if sqlRec.ID == "" {
+				sqlRec.ID = id
+			}
+			sqlRec.Tier = TierSQL
+			rec = sqlRec
+			found = true
+			if p.kv != nil && !opts.SkipKVWriteBack && !shape.RequiresDirectSQL() {
+				kvRec := sqlRec
+				kvRec.Blobs = nil
+				if raw, encErr := p.codec.Encode(kvRec); encErr == nil {
+					ttl := opts.KVTTL
+					if ttl <= 0 {
+						ttl = p.defaultKVTTL
+					}
+					_ = p.kv.SetBatchVersioned(ctx, kind, map[string]VersionedBytes{
+						id: {Version: sqlRec.Version, Fence: sqlRec.Fence, Data: raw},
+					}, ttl)
+				}
+			}
+		}
+	}
+
+	if p.ds != nil && (opts.IncludeTimeline || opts.DatastoreKind != "") {
+		dsKind := opts.DatastoreKind
+		if dsKind == "" {
+			dsKind = kind
+		}
+		dsHits, err := p.ds.GetBatch(ctx, dsKind, idArr[:])
+		if err != nil {
+			return Record{}, false, err
+		}
+		if dsRec, ok := dsHits[id]; ok {
+			if dsRec.ID == "" {
+				dsRec.ID = id
+			}
+			dsRec.Tier = TierDatastore
+			if found {
+				rec = MergeRecords(shape, rec, dsRec)
+			} else if !shape.IsACID() || p.sql == nil {
+				rec = dsRec
+				found = true
+			}
+		}
+	}
+
+	if !found {
+		return Record{}, false, nil
+	}
+
+	if opts.HydrateBlobs && len(rec.BlobRefs) > 0 {
+		one := [1]Record{rec}
+		if err := p.hydrateBlobs(ctx, one[:], opts.BlobFields, opts.BlobConcurrency); err != nil {
+			return Record{}, false, err
+		}
+		rec = one[0]
+	}
+	return rec, true, nil
 }
 
 // GetBatch executes a 4-tier batched hydration DAG:
@@ -362,8 +454,14 @@ func (p *Planner) QueryAndGate(ctx context.Context, dsQuery Query, org, channel,
 	}
 
 	permitted := make([]Record, 0, len(rows))
-	permittedActorIDs := make([]string, 0, len(actorIDs))
-	permittedSeen := make(map[string]struct{}, len(actorIDs))
+	var (
+		permittedActorIDs []string
+		permittedSeen     map[string]struct{}
+	)
+	if opts.HydrateKind != "" {
+		permittedActorIDs = make([]string, 0, len(actorIDs))
+		permittedSeen = make(map[string]struct{}, len(actorIDs))
+	}
 	for i, rec := range rows {
 		aid := rowActor[i]
 		if !allowed[aid] {
@@ -373,9 +471,11 @@ func (p *Planner) QueryAndGate(ctx context.Context, dsQuery Query, org, channel,
 			rec.Tier = TierDatastore
 		}
 		permitted = append(permitted, rec)
-		if _, dup := permittedSeen[aid]; !dup {
-			permittedSeen[aid] = struct{}{}
-			permittedActorIDs = append(permittedActorIDs, aid)
+		if permittedSeen != nil {
+			if _, dup := permittedSeen[aid]; !dup {
+				permittedSeen[aid] = struct{}{}
+				permittedActorIDs = append(permittedActorIDs, aid)
+			}
 		}
 	}
 	if len(permitted) == 0 {
@@ -627,6 +727,12 @@ func extractActorID(rec Record) string {
 }
 
 func dedupeStrings(in []string) []string {
+	if len(in) == 1 {
+		if in[0] == "" {
+			return nil
+		}
+		return in
+	}
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
 	for _, s := range in {

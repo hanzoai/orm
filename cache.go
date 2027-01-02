@@ -3,8 +3,8 @@ package orm
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,7 +124,9 @@ func QueryCacheKey(namespace, kind, queryHash string) string {
 // HashQuery produces a deterministic hash of a query for cache keying.
 func HashQuery(queryStr string) string {
 	h := sha256.Sum256([]byte(queryStr))
-	return fmt.Sprintf("%x", h[:8])
+	var out [16]byte
+	hex.Encode(out[:], h[:8])
+	return string(out[:])
 }
 
 type cacheHolder struct {

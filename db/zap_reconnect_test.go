@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -149,5 +150,41 @@ func TestZapStreaming0x84Response(t *testing.T) {
 	}
 	if got["name"] != "streamed" {
 		t.Fatalf("got %v, want streamed", got)
+	}
+}
+
+// TestZapUDSRoundTrip verifies native binary ZAP over Unix domain socket
+// using the canonical zap:///path/to.sock scheme.
+func TestZapUDSRoundTrip(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "hanzod.zap.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go serveNativeZAPConn(c, func(_ string, _ []byte) (uint32, []byte, [][]byte) {
+				return http.StatusOK, []byte(`[{"id":"k1","data":{"name":"uds-ok"}}]`), nil
+			})
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+
+	z, err := NewZapDB(&ZapConfig{Addr: "zap://" + sock, Backend: ZapSQL, QueryTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewZapDB(zap://UDS): %v", err)
+	}
+	t.Cleanup(func() { _ = z.Close() })
+
+	var got map[string]any
+	if err := z.Get(context.Background(), z.NewKey("k", "k1", 0, nil), &got); err != nil {
+		t.Fatalf("UDS get: %v", err)
+	}
+	if got["name"] != "uds-ok" {
+		t.Fatalf("got %v, want uds-ok", got)
 	}
 }

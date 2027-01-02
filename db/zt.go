@@ -9,8 +9,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -76,7 +76,7 @@ func ztServiceName(raw string, defaultPort int) (service, dialAddr string, isZT 
 			return "", raw, false
 		}
 		if port == "" && defaultPort > 0 {
-			port = fmt.Sprintf("%d", defaultPort)
+			port = strconv.Itoa(defaultPort)
 		}
 		if port != "" {
 			return svc, net.JoinHostPort(svc+".zt", port), true
@@ -85,7 +85,7 @@ func ztServiceName(raw string, defaultPort int) (service, dialAddr string, isZT 
 	}
 	if explicitZT {
 		if port == "" && defaultPort > 0 {
-			port = fmt.Sprintf("%d", defaultPort)
+			port = strconv.Itoa(defaultPort)
 		}
 		if port != "" {
 			return host, net.JoinHostPort(host+".zt", port), true

@@ -169,6 +169,9 @@ func Open(cfg Config) *Conn {
 	case c.cfg.Addr == "":
 		c.disabled = true
 		c.log.Info("datastore disabled", "reason", "no address configured")
+	case isClusterLocalAddr(c.cfg.Addr):
+		c.disabled = true
+		c.log.Error("datastore disabled", "reason", "svc.cluster.local address is forbidden", "addr", c.cfg.Addr)
 	case !ident(c.cfg.Database):
 		c.disabled = true
 		c.log.Error("datastore disabled", "reason", "database is not a bare identifier", "database", c.cfg.Database)
@@ -339,6 +342,9 @@ func (c *Conn) connect() {
 // closed rather than returned, so a failed attempt leaks nothing.
 func (c *Conn) dial() (driver.Conn, error) {
 	addr := c.cfg.Addr
+	if isClusterLocalAddr(addr) {
+		return nil, fmt.Errorf("%w: %q", ErrClusterLocalForbidden, addr)
+	}
 	opts := &ds.Options{
 		Addr: []string{addr},
 		Auth: ds.Auth{

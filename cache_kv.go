@@ -161,13 +161,30 @@ func NewKVCacheFromClient(client *kv.Client, prefix string) *KVCache {
 }
 
 func (c *KVCache) key(parts ...string) string {
+	switch len(parts) {
+	case 0:
+		return c.prefix
+	case 1:
+		return c.prefix + ":" + parts[0]
+	case 2:
+		return c.prefix + ":" + parts[0] + ":" + parts[1]
+	}
+	n := len(c.prefix)
+	for _, p := range parts {
+		n += 1 + len(p)
+	}
 	var k strings.Builder
+	k.Grow(n)
 	k.WriteString(c.prefix)
 	for _, p := range parts {
 		k.WriteByte(':')
 		k.WriteString(p)
 	}
 	return k.String()
+}
+
+func (c *KVCache) entityKey(kind, id string) string {
+	return c.prefix + ":" + kind + ":" + id
 }
 
 func (c *KVCache) genKey(kind string) string {
@@ -221,7 +238,7 @@ func (c *KVCache) storeLocalEpoch(kind string, gen int64) {
 }
 
 func (c *KVCache) GetEntity(ctx context.Context, kind, id string) ([]byte, bool, error) {
-	val, err := c.client.Get(ctx, c.key(kind, id)).Bytes()
+	val, err := c.client.Get(ctx, c.entityKey(kind, id)).Bytes()
 	if err == kv.Nil {
 		return nil, false, nil
 	}
@@ -232,7 +249,7 @@ func (c *KVCache) GetEntity(ctx context.Context, kind, id string) ([]byte, bool,
 }
 
 func (c *KVCache) SetEntity(ctx context.Context, kind, id string, data []byte, ttl time.Duration) error {
-	return c.client.Set(ctx, c.key(kind, id), data, ttl).Err()
+	return c.client.Set(ctx, c.entityKey(kind, id), data, ttl).Err()
 }
 
 // GetEntities fetches multiple entities for a kind in a single MGET round-trip.
@@ -240,9 +257,10 @@ func (c *KVCache) GetEntities(ctx context.Context, kind string, ids []string) (m
 	if len(ids) == 0 {
 		return map[string][]byte{}, nil
 	}
+	base := c.prefix + ":" + kind + ":"
 	keys := make([]string, len(ids))
 	for i, id := range ids {
-		keys[i] = c.key(kind, id)
+		keys[i] = base + id
 	}
 	vals, err := c.client.MGet(ctx, keys...).Result()
 	if err != nil {
@@ -268,9 +286,10 @@ func (c *KVCache) SetEntities(ctx context.Context, kind string, items map[string
 	if len(items) == 0 {
 		return nil
 	}
+	base := c.prefix + ":" + kind + ":"
 	pipe := c.client.Pipeline()
 	for id, data := range items {
-		pipe.Set(ctx, c.key(kind, id), data, ttl)
+		pipe.Set(ctx, base+id, data, ttl)
 	}
 	_, err := pipe.Exec(ctx)
 	return err
@@ -289,7 +308,7 @@ func (c *KVCache) SetEntityVersioned(ctx context.Context, kind, id string, versi
 	res, err := kvVersionedSetScript.Run(
 		ctx,
 		c.client,
-		[]string{c.key(kind, id), c.versionKey(kind, id)},
+		[]string{c.entityKey(kind, id), c.versionKey(kind, id)},
 		string(verBuf[:]),
 		data,
 		ttlMs,
@@ -303,7 +322,7 @@ func (c *KVCache) SetEntityVersioned(ctx context.Context, kind, id string, versi
 // InvalidateEntity deletes the entity key and bumps the kind epoch in a single pipelined round-trip.
 func (c *KVCache) InvalidateEntity(ctx context.Context, kind, id string) error {
 	pipe := c.client.Pipeline()
-	pipe.Del(ctx, c.key(kind, id))
+	pipe.Del(ctx, c.entityKey(kind, id))
 	incrCmd := pipe.Incr(ctx, c.genKey(kind))
 	if _, err := pipe.Exec(ctx); err != nil {
 		c.epochCache.Delete(kind)

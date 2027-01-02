@@ -30,6 +30,11 @@ var (
 	// strict Pure-PQ TLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA, NextProtos nil),
 	// including any P-256 or classical curve.
 	ErrPurePQRequired = errors.New("db: zap: pure post-quantum mTLS 1.3 (MLKEM1024 + ML-DSA, NextProtos nil) required")
+
+	// ErrClusterLocalForbidden is returned fail-closed when a Kubernetes
+	// *.svc.cluster.local address is configured instead of Hanzo ZT (.zt)
+	// or ZAP over UDS (zap:///path/to.sock).
+	ErrClusterLocalForbidden = errors.New("db: zap: *.svc.cluster.local addresses are forbidden; use zap://<service>.zt or zap:///path/to.sock")
 )
 
 // IsPQCert reports whether cert uses a pure post-quantum FIPS 204 ML-DSA
@@ -340,10 +345,33 @@ func serverNameFromAddr(addr string) string {
 	return s
 }
 
+func isClusterLocalHost(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	return host == "svc.cluster.local" || strings.HasSuffix(host, ".svc.cluster.local")
+}
+
+func stripUnixQuery(sock string) string {
+	if i := strings.IndexAny(sock, "?#"); i >= 0 {
+		sock = sock[:i]
+	}
+	return strings.TrimSpace(sock)
+}
+
 // resolveZapEndpoint parses the backend address, rejects legacy ZAP-HTTP/1.0
-// schemes fail-closed, detects unix sockets, and resolves strict Pure-PQ mTLS
-// 1.3 configuration when explicitly requested by scheme, cfg.TLSConfig,
-// cfg.PurePQ, or HANZO_ORM_ZAP_PQ=true.
+// schemes and *.svc.cluster.local hosts fail-closed, detects unix sockets
+// (unix://, zap+unix://, sql+unix://, zap:///path/to.sock, /path/to.sock), and
+// resolves strict Pure-PQ mTLS 1.3 configuration when explicitly requested by
+// scheme, cfg.TLSConfig, cfg.PurePQ, or HANZO_ORM_ZAP_PQ=true.
 func resolveZapEndpoint(cfg *ZapConfig) (network, addr string, tlsCfg *tls.Config, err error) {
 	addr = strings.TrimSpace(cfg.Addr)
 	if addr == "" {
@@ -360,7 +388,29 @@ func resolveZapEndpoint(cfg *ZapConfig) (network, addr string, tlsCfg *tls.Confi
 		strings.HasPrefix(lower, "zaphttps://"):
 		return "", "", nil, fmt.Errorf("%w: %q", ErrZapHTTPForbidden, cfg.Addr)
 	case strings.HasPrefix(lower, "unix://"):
-		addr = addr[len("unix://"):]
+		addr = stripUnixQuery(addr[len("unix://"):])
+		if addr == "" {
+			return "", "", nil, errors.New("db: zap unix socket path required")
+		}
+		if cfg.TLSConfig != nil {
+			if _, err := PurePQTLSConfig(cfg.TLSConfig); err != nil {
+				return "", "", nil, err
+			}
+		}
+		return "unix", addr, nil, nil
+	case strings.HasPrefix(lower, "zap+unix://"):
+		addr = stripUnixQuery(addr[len("zap+unix://"):])
+		if addr == "" {
+			return "", "", nil, errors.New("db: zap unix socket path required")
+		}
+		if cfg.TLSConfig != nil {
+			if _, err := PurePQTLSConfig(cfg.TLSConfig); err != nil {
+				return "", "", nil, err
+			}
+		}
+		return "unix", addr, nil, nil
+	case strings.HasPrefix(lower, "sql+unix://"):
+		addr = stripUnixQuery(addr[len("sql+unix://"):])
 		if addr == "" {
 			return "", "", nil, errors.New("db: zap unix socket path required")
 		}
@@ -408,12 +458,19 @@ func resolveZapEndpoint(cfg *ZapConfig) (network, addr string, tlsCfg *tls.Confi
 		return "", "", nil, errors.New("db: zap addr required")
 	}
 	if strings.HasPrefix(addr, "/") || strings.HasPrefix(addr, "./") || strings.HasPrefix(addr, "@") {
+		addr = stripUnixQuery(addr)
+		if addr == "" {
+			return "", "", nil, errors.New("db: zap unix socket path required")
+		}
 		if cfg.TLSConfig != nil {
 			if _, err := PurePQTLSConfig(cfg.TLSConfig); err != nil {
 				return "", "", nil, err
 			}
 		}
 		return "unix", addr, nil, nil
+	}
+	if isClusterLocalHost(addr) {
+		return "", "", nil, fmt.Errorf("%w: %q", ErrClusterLocalForbidden, cfg.Addr)
 	}
 
 	if cfg.TLSConfig != nil {

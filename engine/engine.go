@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"hanzo.ai/orm/names"
 )
@@ -19,14 +21,20 @@ type Engine struct {
 	driver string // "postgres", "sqlite3", "mysql"
 	dsn    string
 
-	mu           sync.RWMutex
-	tables       map[string]*TableMeta
-	tablesByType map[reflect.Type]*TableMeta
+	mu               sync.RWMutex
+	tables           map[string]*TableMeta
+	tablesByType     map[reflect.Type]*TableMeta
+	tablesByTypeSnap atomic.Pointer[map[reflect.Type]*TableMeta]
 
 	mapper      names.Mapper
 	tableMapper names.Mapper
 
 	showSQL bool
+}
+
+func (e *Engine) publishTablesByTypeLocked() {
+	snap := maps.Clone(e.tablesByType)
+	e.tablesByTypeSnap.Store(&snap)
 }
 
 // NewEngine creates an Engine from a driver name and DSN.
@@ -107,6 +115,7 @@ func (e *Engine) SetMapper(mapper names.Mapper) {
 	e.mapper = mapper
 	e.tableMapper = mapper
 	clear(e.tablesByType)
+	e.publishTablesByTypeLocked()
 	e.mu.Unlock()
 }
 
@@ -115,6 +124,7 @@ func (e *Engine) SetColumnMapper(mapper names.Mapper) {
 	e.mu.Lock()
 	e.mapper = mapper
 	clear(e.tablesByType)
+	e.publishTablesByTypeLocked()
 	e.mu.Unlock()
 }
 
@@ -123,6 +133,7 @@ func (e *Engine) SetTableMapper(mapper names.Mapper) {
 	e.mu.Lock()
 	e.tableMapper = mapper
 	clear(e.tablesByType)
+	e.publishTablesByTypeLocked()
 	e.mu.Unlock()
 }
 
@@ -150,6 +161,7 @@ func (e *Engine) Sync2(beans ...any) error {
 			e.tablesByType = make(map[reflect.Type]*TableMeta)
 		}
 		e.tablesByType[typ] = table
+		e.publishTablesByTypeLocked()
 		e.mu.Unlock()
 
 		if err := e.syncTable(table); err != nil {
@@ -300,6 +312,12 @@ func (e *Engine) tableMetaByType(typ reflect.Type) *TableMeta {
 		typ = typ.Elem()
 	}
 
+	if snap := e.tablesByTypeSnap.Load(); snap != nil {
+		if t, ok := (*snap)[typ]; ok {
+			return t
+		}
+	}
+
 	e.mu.RLock()
 	if t, ok := e.tablesByType[typ]; ok {
 		e.mu.RUnlock()
@@ -319,6 +337,7 @@ func (e *Engine) tableMetaByType(typ reflect.Type) *TableMeta {
 			e.tablesByType = make(map[reflect.Type]*TableMeta)
 		}
 		e.tablesByType[typ] = t
+		e.publishTablesByTypeLocked()
 		e.mu.Unlock()
 		return t
 	}
@@ -334,6 +353,7 @@ func (e *Engine) tableMetaByType(typ reflect.Type) *TableMeta {
 		e.tablesByType = make(map[reflect.Type]*TableMeta)
 	}
 	e.tablesByType[typ] = table
+	e.publishTablesByTypeLocked()
 	e.mu.Unlock()
 
 	return table

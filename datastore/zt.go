@@ -17,6 +17,10 @@ import (
 // address omits an explicit port.
 const DefaultZAPPort = "9999"
 
+// ErrClusterLocalForbidden is returned fail-closed when a Kubernetes
+// *.svc.cluster.local address is configured instead of Hanzo ZT (.zt) or UDS.
+var ErrClusterLocalForbidden = errors.New("datastore: *.svc.cluster.local addresses are forbidden; use zap://<service>.zt or zap:///path/to.sock")
+
 // ZTDialFunc dials a logical Hanzo Zero Trust (hanzozt) service name (e.g.
 // "datastore") over the process's shared fabric context.
 type ZTDialFunc func(ctx context.Context, service string) (net.Conn, error)
@@ -42,32 +46,77 @@ func registeredZTDialer() ZTDialFunc {
 	return fn
 }
 
+func stripUDSQuery(sock string) string {
+	if i := strings.IndexAny(sock, "?#"); i >= 0 {
+		sock = sock[:i]
+	}
+	return strings.TrimSpace(sock)
+}
+
+func isClusterLocalAddr(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if _, ok := parseUDSAddr(s); ok {
+		return false
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	return host == "svc.cluster.local" || strings.HasSuffix(host, ".svc.cluster.local")
+}
+
 func parseUDSAddr(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "@") {
+		sock := stripUDSQuery(s)
+		if sock == "" {
+			return "", false
+		}
+		return sock, true
+	}
 	idx := strings.Index(s, "://")
 	if idx < 0 {
 		return "", false
 	}
 	scheme := strings.ToLower(strings.TrimSpace(s[:idx]))
+	rest := s[idx+3:]
 	isUnix := false
+	isZAP := false
 	for _, tok := range strings.Split(scheme, "+") {
-		if tok == "unix" {
+		switch tok {
+		case "unix":
 			isUnix = true
-			break
+		case "zap":
+			isZAP = true
 		}
 	}
-	if !isUnix {
-		return "", false
+	if isUnix {
+		sock := stripUDSQuery(rest)
+		if sock == "" {
+			return "", false
+		}
+		return sock, true
 	}
-	sock := s[idx+3:]
-	if i := strings.IndexAny(sock, "?#"); i >= 0 {
-		sock = sock[:i]
+	if isZAP && (strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "./") || strings.HasPrefix(rest, "@")) {
+		sock := stripUDSQuery(rest)
+		if sock == "" {
+			return "", false
+		}
+		return sock, true
 	}
-	sock = strings.TrimSpace(sock)
-	if sock == "" {
-		return "", false
-	}
-	return sock, true
+	return "", false
 }
 
 func parseZTAddr(raw string) (service, dialAddr string, isZT bool) {

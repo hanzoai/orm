@@ -7,10 +7,19 @@ package db
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
 )
+
+func TestDefaultZAPPortsAre9999(t *testing.T) {
+	for _, b := range []ZapBackend{ZapSQL, ZapKV, ZapDocumentDB, ZapDatastore} {
+		if got := DefaultPorts[b]; got != DefaultZAPPort || got != 9999 {
+			t.Errorf("DefaultPorts[%d] = %d, want 9999", b, got)
+		}
+	}
+}
 
 func TestZTServiceName(t *testing.T) {
 	cases := []struct {
@@ -20,20 +29,48 @@ func TestZTServiceName(t *testing.T) {
 		wantAddr string
 		wantZT   bool
 	}{
-		{"zt://sql-zap", 9655, "sql-zap", "sql-zap.zt:9655", true},
-		{"sql://sql-zap.zt:9655", 9655, "sql-zap", "sql-zap.zt:9655", true},
-		{"sql-zap.zt:9655", 9655, "sql-zap", "sql-zap.zt:9655", true},
-		{"sql-zap.zt", 9651, "sql-zap", "sql-zap.zt:9651", true},
-		{"zap+pq+zt://sql-zap", 9655, "sql-zap", "sql-zap.zt:9655", true},
-		{"zap+purepq+zt://sql-zap", 9655, "sql-zap", "sql-zap.zt:9655", true},
-		{"sql-ha.hanzo.svc.cluster.local:9655", 9655, "", "sql-ha.hanzo.svc.cluster.local:9655", false},
-		{"127.0.0.1:9651", 9651, "", "127.0.0.1:9651", false},
+		{"zt://sql-zap", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"zap://sql-zap.zt", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"sql://sql-zap.zt:9999", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"sql-zap.zt:9999", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"sql-zap.zt", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"zap+pq+zt://sql-zap", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"zap+purepq+zt://sql-zap", DefaultZAPPort, "sql-zap", "sql-zap.zt:9999", true},
+		{"sql-ha.hanzo.svc.cluster.local:9999", DefaultZAPPort, "", "sql-ha.hanzo.svc.cluster.local:9999", false},
+		{"127.0.0.1:9999", DefaultZAPPort, "", "127.0.0.1:9999", false},
 	}
 	for _, tc := range cases {
 		svc, addr, ok := ztServiceName(tc.in, tc.defPort)
 		if ok != tc.wantZT || svc != tc.wantSvc || addr != tc.wantAddr {
 			t.Errorf("ztServiceName(%q, %d) = (%q, %q, %v), want (%q, %q, %v)",
 				tc.in, tc.defPort, svc, addr, ok, tc.wantSvc, tc.wantAddr, tc.wantZT)
+		}
+	}
+}
+
+func TestZapEndpointUDSAndClusterLocalRejection(t *testing.T) {
+	for _, raw := range []string{
+		"zap:///run/hanzo/hanzod.zap.sock",
+		"unix:///run/hanzo/hanzod.zap.sock",
+		"zap+unix:///run/hanzo/hanzod.zap.sock",
+		"sql+unix:///run/hanzo/hanzod.zap.sock?timeout=5s",
+		"/run/hanzo/hanzod.zap.sock",
+	} {
+		netw, addr, tlsCfg, err := resolveZapEndpoint(&ZapConfig{Addr: raw, Backend: ZapSQL})
+		if err != nil || netw != "unix" || addr != "/run/hanzo/hanzod.zap.sock" || tlsCfg != nil {
+			t.Errorf("resolveZapEndpoint(%q) = (%q, %q, %v, %v), want (unix, /run/hanzo/hanzod.zap.sock, nil, nil)",
+				raw, netw, addr, tlsCfg, err)
+		}
+	}
+
+	for _, raw := range []string{
+		"sql-ha.hanzo.svc.cluster.local:9999",
+		"zap://sql.hanzo.svc.cluster.local",
+		"sql://sql-ha.hanzo.svc.cluster.local:9999",
+		"zap+pq://kv.hanzo.svc.cluster.local:9999",
+	} {
+		if _, err := NewZapDB(&ZapConfig{Addr: raw, Backend: ZapSQL}); !errors.Is(err, ErrClusterLocalForbidden) {
+			t.Errorf("NewZapDB(%q) err = %v, want ErrClusterLocalForbidden", raw, err)
 		}
 	}
 }

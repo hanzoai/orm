@@ -95,13 +95,45 @@ func NewMemoryCache(maxSize int) *MemoryCache {
 	return c
 }
 
+func fnvHashString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
 func shardIndex(key string) uint64 {
+	return fnvHashString(fnvOffset64, key) & memoryCacheShardMask
+}
+
+func shardIndexBytes(key []byte) uint64 {
 	h := fnvOffset64
-	for i := 0; i < len(key); i++ {
-		h ^= uint64(key[i])
+	for _, b := range key {
+		h ^= uint64(b)
 		h *= fnvPrime64
 	}
 	return h & memoryCacheShardMask
+}
+
+func appendEntityKey(buf []byte, kind, id string) []byte {
+	buf = append(buf, CacheKeyPrefix...)
+	buf = append(buf, ':')
+	buf = append(buf, kind...)
+	buf = append(buf, ':')
+	buf = append(buf, id...)
+	return buf
+}
+
+func appendEpochQueryKey(buf []byte, prefix, kind string, epoch uint64, queryHash string) []byte {
+	buf = append(buf, prefix...)
+	buf = append(buf, ':')
+	buf = append(buf, kind...)
+	buf = append(buf, ":q:g"...)
+	buf = strconv.AppendUint(buf, epoch, 10)
+	buf = append(buf, ':')
+	buf = append(buf, queryHash...)
+	return buf
 }
 
 func deadlineNano(now int64, ttl time.Duration) int64 {
@@ -227,11 +259,11 @@ func (c *MemoryCache) evictGlobalOverflow() {
 	}
 }
 
-func (c *MemoryCache) get(key string) ([]byte, bool) {
+func (c *MemoryCache) getBytes(key []byte) ([]byte, bool) {
 	now := time.Now().UnixNano()
-	s := &c.shards[shardIndex(key)]
+	s := &c.shards[shardIndexBytes(key)]
 	s.mu.Lock()
-	e, ok := s.entries[key]
+	e, ok := s.entries[string(key)]
 	if !ok {
 		s.mu.Unlock()
 		return nil, false
@@ -254,14 +286,14 @@ func (c *MemoryCache) get(key string) ([]byte, bool) {
 	return data, true
 }
 
-func (c *MemoryCache) set(key string, data []byte, ttl time.Duration) {
+func (c *MemoryCache) setBytes(key []byte, data []byte, ttl time.Duration) {
 	now := time.Now().UnixNano()
 	exp := deadlineNano(now, ttl)
 	trackClock := c.maxSize < memoryCacheShards
 
-	s := &c.shards[shardIndex(key)]
+	s := &c.shards[shardIndexBytes(key)]
 	s.mu.Lock()
-	delta := c.upsertLocked(s, key, data, exp, trackClock)
+	delta := c.upsertBytesLocked(s, key, data, exp, trackClock)
 	s.mu.Unlock()
 
 	if delta != 0 {
@@ -272,8 +304,8 @@ func (c *MemoryCache) set(key string, data []byte, ttl time.Duration) {
 	}
 }
 
-func (c *MemoryCache) upsertLocked(s *cacheShard, key string, data []byte, exp int64, trackClock bool) int64 {
-	if e, ok := s.entries[key]; ok {
+func (c *MemoryCache) upsertBytesLocked(s *cacheShard, key []byte, data []byte, exp int64, trackClock bool) int64 {
+	if e, ok := s.entries[string(key)]; ok {
 		e.data = data
 		e.expiresAt = exp
 		s.moveToFrontLocked(e)
@@ -283,11 +315,12 @@ func (c *MemoryCache) upsertLocked(s *cacheShard, key string, data []byte, exp i
 		return 0
 	}
 
+	k := string(key)
 	var ver uint64
 	if s.tombstones != nil {
-		if tv, ok := s.tombstones[key]; ok {
+		if tv, ok := s.tombstones[k]; ok {
 			ver = tv
-			delete(s.tombstones, key)
+			delete(s.tombstones, k)
 		}
 	}
 
@@ -299,7 +332,7 @@ func (c *MemoryCache) upsertLocked(s *cacheShard, key string, data []byte, exp i
 	}
 
 	e := &cacheEntry{
-		key:       key,
+		key:       k,
 		data:      data,
 		expiresAt: exp,
 		version:   ver,
@@ -307,19 +340,21 @@ func (c *MemoryCache) upsertLocked(s *cacheShard, key string, data []byte, exp i
 	if trackClock {
 		e.lastAccess = c.accessClock.Add(1)
 	}
-	s.entries[key] = e
+	s.entries[k] = e
 	s.pushFrontLocked(e)
 	delta++
 	return delta
 }
 
 func (c *MemoryCache) GetEntity(_ context.Context, kind, id string) ([]byte, bool, error) {
-	data, ok := c.get(EntityCacheKey("", kind, id))
+	var keyBuf [128]byte
+	data, ok := c.getBytes(appendEntityKey(keyBuf[:0], kind, id))
 	return data, ok, nil
 }
 
 func (c *MemoryCache) SetEntity(_ context.Context, kind, id string, data []byte, ttl time.Duration) error {
-	c.set(EntityCacheKey("", kind, id), data, ttl)
+	var keyBuf [128]byte
+	c.setBytes(appendEntityKey(keyBuf[:0], kind, id), data, ttl)
 	return nil
 }
 
@@ -334,15 +369,23 @@ func (c *MemoryCache) GetEntities(_ context.Context, kind string, ids []string) 
 	for i := range heads {
 		heads[i] = -1
 	}
-	next := make([]int, n)
-	keys := make([]string, n)
+	var nextStack [128]int
+	var next []int
+	if n <= len(nextStack) {
+		next = nextStack[:n]
+	} else {
+		next = make([]int, n)
+	}
 	var touched [memoryCacheShards]uint8
 	touchedCount := 0
 
+	baseHash := fnvHashString(fnvOffset64, CacheKeyPrefix)
+	baseHash = (baseHash ^ ':') * fnvPrime64
+	baseHash = fnvHashString(baseHash, kind)
+	baseHash = (baseHash ^ ':') * fnvPrime64
+
 	for i, id := range ids {
-		k := EntityCacheKey("", kind, id)
-		keys[i] = k
-		idx := shardIndex(k)
+		idx := fnvHashString(baseHash, id) & memoryCacheShardMask
 		if heads[idx] == -1 {
 			touched[touchedCount] = uint8(idx)
 			touchedCount++
@@ -356,12 +399,20 @@ func (c *MemoryCache) GetEntities(_ context.Context, kind string, ids []string) 
 	trackClock := c.maxSize < memoryCacheShards
 	var removed int64
 
+	var keyBuf [128]byte
+	prefix := append(keyBuf[:0], CacheKeyPrefix...)
+	prefix = append(prefix, ':')
+	prefix = append(prefix, kind...)
+	prefix = append(prefix, ':')
+	prefixLen := len(prefix)
+
 	for t := 0; t < touchedCount; t++ {
 		sIdx := touched[t]
 		s := &c.shards[sIdx]
 		s.mu.Lock()
 		for i := heads[sIdx]; i != -1; i = next[i] {
-			e, ok := s.entries[keys[i]]
+			k := append(prefix[:prefixLen], ids[i]...)
+			e, ok := s.entries[string(k)]
 			if !ok {
 				continue
 			}
@@ -399,18 +450,36 @@ func (c *MemoryCache) SetEntities(_ context.Context, kind string, items map[stri
 	for i := range heads {
 		heads[i] = -1
 	}
-	next := make([]int, n)
-	keys := make([]string, n)
-	vals := make([][]byte, n)
+	var (
+		nextStack [128]int
+		idStack   [128]string
+		valStack  [128][]byte
+		next      []int
+		ids       []string
+		vals      [][]byte
+	)
+	if n <= len(nextStack) {
+		next = nextStack[:n]
+		ids = idStack[:n]
+		vals = valStack[:n]
+	} else {
+		next = make([]int, n)
+		ids = make([]string, n)
+		vals = make([][]byte, n)
+	}
 	var touched [memoryCacheShards]uint8
 	touchedCount := 0
 
+	baseHash := fnvHashString(fnvOffset64, CacheKeyPrefix)
+	baseHash = (baseHash ^ ':') * fnvPrime64
+	baseHash = fnvHashString(baseHash, kind)
+	baseHash = (baseHash ^ ':') * fnvPrime64
+
 	i := 0
 	for id, data := range items {
-		k := EntityCacheKey("", kind, id)
-		keys[i] = k
+		ids[i] = id
 		vals[i] = data
-		idx := shardIndex(k)
+		idx := fnvHashString(baseHash, id) & memoryCacheShardMask
 		if heads[idx] == -1 {
 			touched[touchedCount] = uint8(idx)
 			touchedCount++
@@ -425,12 +494,20 @@ func (c *MemoryCache) SetEntities(_ context.Context, kind string, items map[stri
 	trackClock := c.maxSize < memoryCacheShards
 	var delta int64
 
+	var keyBuf [128]byte
+	prefix := append(keyBuf[:0], CacheKeyPrefix...)
+	prefix = append(prefix, ':')
+	prefix = append(prefix, kind...)
+	prefix = append(prefix, ':')
+	prefixLen := len(prefix)
+
 	for t := 0; t < touchedCount; t++ {
 		sIdx := touched[t]
 		s := &c.shards[sIdx]
 		s.mu.Lock()
 		for j := heads[sIdx]; j != -1; j = next[j] {
-			delta += c.upsertLocked(s, keys[j], vals[j], exp, trackClock)
+			k := append(prefix[:prefixLen], ids[j]...)
+			delta += c.upsertBytesLocked(s, k, vals[j], exp, trackClock)
 		}
 		s.mu.Unlock()
 	}
@@ -446,15 +523,16 @@ func (c *MemoryCache) SetEntities(_ context.Context, kind string, items map[stri
 
 // SetEntityVersioned writes data only if version is strictly greater than the stored or tombstoned version.
 func (c *MemoryCache) SetEntityVersioned(_ context.Context, kind, id string, version uint64, data []byte, ttl time.Duration) (bool, error) {
-	key := EntityCacheKey("", kind, id)
+	var keyBuf [128]byte
+	key := appendEntityKey(keyBuf[:0], kind, id)
 	now := time.Now().UnixNano()
 	exp := deadlineNano(now, ttl)
 	trackClock := c.maxSize < memoryCacheShards
 
-	s := &c.shards[shardIndex(key)]
+	s := &c.shards[shardIndexBytes(key)]
 	s.mu.Lock()
 
-	if e, ok := s.entries[key]; ok {
+	if e, ok := s.entries[string(key)]; ok {
 		if version <= e.version {
 			s.mu.Unlock()
 			return false, nil
@@ -471,12 +549,12 @@ func (c *MemoryCache) SetEntityVersioned(_ context.Context, kind, id string, ver
 	}
 
 	if s.tombstones != nil {
-		if tv, ok := s.tombstones[key]; ok {
+		if tv, ok := s.tombstones[string(key)]; ok {
 			if version <= tv {
 				s.mu.Unlock()
 				return false, nil
 			}
-			delete(s.tombstones, key)
+			delete(s.tombstones, string(key))
 		}
 	}
 
@@ -487,8 +565,9 @@ func (c *MemoryCache) SetEntityVersioned(_ context.Context, kind, id string, ver
 		}
 	}
 
+	k := string(key)
 	e := &cacheEntry{
-		key:       key,
+		key:       k,
 		data:      data,
 		expiresAt: exp,
 		version:   version,
@@ -496,7 +575,7 @@ func (c *MemoryCache) SetEntityVersioned(_ context.Context, kind, id string, ver
 	if trackClock {
 		e.lastAccess = c.accessClock.Add(1)
 	}
-	s.entries[key] = e
+	s.entries[k] = e
 	s.pushFrontLocked(e)
 	delta++
 	s.mu.Unlock()
@@ -511,10 +590,11 @@ func (c *MemoryCache) SetEntityVersioned(_ context.Context, kind, id string, ver
 }
 
 func (c *MemoryCache) InvalidateEntity(_ context.Context, kind, id string) error {
-	key := EntityCacheKey("", kind, id)
-	s := &c.shards[shardIndex(key)]
+	var keyBuf [128]byte
+	key := appendEntityKey(keyBuf[:0], kind, id)
+	s := &c.shards[shardIndexBytes(key)]
 	s.mu.Lock()
-	if e, ok := s.entries[key]; ok {
+	if e, ok := s.entries[string(key)]; ok {
 		s.removeLocked(e)
 		if e.version > 0 {
 			s.recordTombstoneLocked(e.key, e.version)
@@ -538,13 +618,15 @@ func (c *MemoryCache) InvalidateKind(_ context.Context, kind string) error {
 
 func (c *MemoryCache) GetQuery(_ context.Context, kind, queryHash string) ([]byte, bool, error) {
 	epoch := c.kindEpoch(kind).Load()
-	data, ok := c.get(epochQueryKey(CacheKeyPrefix, kind, epoch, queryHash))
+	var keyBuf [128]byte
+	data, ok := c.getBytes(appendEpochQueryKey(keyBuf[:0], CacheKeyPrefix, kind, epoch, queryHash))
 	return data, ok, nil
 }
 
 func (c *MemoryCache) SetQuery(_ context.Context, kind, queryHash string, data []byte, ttl time.Duration) error {
 	epoch := c.kindEpoch(kind).Load()
-	c.set(epochQueryKey(CacheKeyPrefix, kind, epoch, queryHash), data, ttl)
+	var keyBuf [128]byte
+	c.setBytes(appendEpochQueryKey(keyBuf[:0], CacheKeyPrefix, kind, epoch, queryHash), data, ttl)
 	return nil
 }
 

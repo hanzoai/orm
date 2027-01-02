@@ -10,8 +10,47 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+type scanBuf struct {
+	rawVals  []any
+	scanDest []any
+	initCap  int
+}
+
+var scanBufPool = sync.Pool{
+	New: func() any {
+		return &scanBuf{}
+	},
+}
+
+func acquireScanBuf(n int) *scanBuf {
+	sb := scanBufPool.Get().(*scanBuf)
+	if sb.initCap < n {
+		alloc := max(n, 16)
+		sb.rawVals = make([]any, alloc)
+		sb.scanDest = make([]any, alloc)
+		for i := range alloc {
+			sb.scanDest[i] = &sb.rawVals[i]
+		}
+		sb.initCap = alloc
+	}
+	sb.rawVals = sb.rawVals[:n]
+	sb.scanDest = sb.scanDest[:n]
+	return sb
+}
+
+func releaseScanBuf(sb *scanBuf) {
+	clear(sb.rawVals)
+	if sb.initCap > 128 {
+		sb.rawVals = nil
+		sb.scanDest = nil
+		sb.initCap = 0
+	}
+	scanBufPool.Put(sb)
+}
 
 // Session provides the xorm-compatible fluent query/mutation API.
 type Session struct {
@@ -255,11 +294,7 @@ func (s *Session) Get(bean any) (bool, error) {
 
 		s.buildJoins(b)
 
-		where := s.buildWhere(table, bean)
-		if len(where) > 0 {
-			b.WriteString(" WHERE ")
-			buildConditions(b, where)
-		}
+		s.writeWhere(b, table, bean)
 
 		s.buildOrderBy(b)
 
@@ -313,11 +348,7 @@ func (s *Session) Find(beans any, conds ...any) error {
 
 		s.buildJoins(b)
 
-		where := s.buildWhereOnly(table)
-		if len(where) > 0 {
-			b.WriteString(" WHERE ")
-			buildConditions(b, where)
-		}
+		s.writeWhereOnly(b, table)
 
 		if len(s.groupBy) > 0 {
 			b.WriteString(" GROUP BY ")
@@ -354,11 +385,10 @@ func (s *Session) Find(beans any, conds ...any) error {
 	for i, colName := range columns {
 		colMetas[i] = table.colByName[colName]
 	}
-	rawVals := make([]any, len(columns))
-	scanDest := make([]any, len(columns))
-	for i := range rawVals {
-		scanDest[i] = &rawVals[i]
-	}
+	sb := acquireScanBuf(len(columns))
+	defer releaseScanBuf(sb)
+	rawVals := sb.rawVals
+	scanDest := sb.scanDest
 
 	slice := sliceVal.Elem()
 	sliceType := slice.Type()
@@ -500,11 +530,7 @@ func (s *Session) Update(bean any, conds ...any) (int64, error) {
 		b.WriteArg(vals[i])
 	}
 
-	where := s.buildWhere(table, bean)
-	if len(where) > 0 {
-		b.WriteString(" WHERE ")
-		buildConditions(b, where)
-	}
+	s.writeWhere(b, table, bean)
 
 	result, err := s.exec(b.String(), b.Args()...)
 	if err != nil {
@@ -527,11 +553,7 @@ func (s *Session) Delete(bean any) (int64, error) {
 	b.WriteString("DELETE FROM ")
 	b.WriteString(table.quoted(s.engine.driver))
 
-	where := s.buildWhere(table, bean)
-	if len(where) > 0 {
-		b.WriteString(" WHERE ")
-		buildConditions(b, where)
-	}
+	s.writeWhere(b, table, bean)
 
 	result, err := s.exec(b.String(), b.Args()...)
 	if err != nil {
@@ -563,16 +585,10 @@ func (s *Session) Count(bean ...any) (int64, error) {
 	b.WriteString("SELECT COUNT(*) FROM ")
 	b.WriteString(table.quoted(s.engine.driver))
 
-	var where []condition
 	if len(bean) > 0 && bean[0] != nil {
-		where = s.buildWhere(table, bean[0])
+		s.writeWhere(b, table, bean[0])
 	} else {
-		where = s.buildWhereOnly(table)
-	}
-
-	if len(where) > 0 {
-		b.WriteString(" WHERE ")
-		buildConditions(b, where)
+		s.writeWhereOnly(b, table)
 	}
 
 	var count int64
@@ -686,16 +702,10 @@ func (s *Session) Exist(bean ...any) (bool, error) {
 	b.WriteString("SELECT 1 FROM ")
 	b.WriteString(table.quoted(s.engine.driver))
 
-	var where []condition
 	if len(bean) > 0 && bean[0] != nil {
-		where = s.buildWhere(table, bean[0])
+		s.writeWhere(b, table, bean[0])
 	} else {
-		where = s.buildWhereOnly(table)
-	}
-
-	if len(where) > 0 {
-		b.WriteString(" WHERE ")
-		buildConditions(b, where)
+		s.writeWhereOnly(b, table)
 	}
 	b.WriteString(" LIMIT 1")
 
@@ -763,99 +773,74 @@ func (s *Session) writeSelectCols(b *Builder, table *TableMeta) {
 	b.Append('*')
 }
 
-func (s *Session) buildWhere(table *TableMeta, bean any) []condition {
-	conds := make([]condition, 0, len(s.wheres)+2)
-
-	// Add PK condition if set
-	if s.pk != nil {
-		pkConds := s.buildPKCondition(table)
-		conds = append(conds, pkConds...)
+func writeWhereSep(b *Builder, wrote *bool, or bool) {
+	if !*wrote {
+		b.WriteString(" WHERE ")
+		*wrote = true
+	} else if or {
+		b.WriteString(" OR ")
+	} else {
+		b.WriteString(" AND ")
 	}
-
-	// Add explicit WHERE conditions
-	conds = append(conds, s.wheres...)
-
-	// Add non-zero bean field conditions for Get (xorm behavior)
-	if bean != nil && s.pk == nil && len(s.wheres) == 0 {
-		beanConds := s.beanFieldConditions(bean, table)
-		conds = append(conds, beanConds...)
-	}
-
-	return conds
 }
 
-func (s *Session) buildWhereOnly(table *TableMeta) []condition {
-	conds := make([]condition, 0, len(s.wheres)+2)
-
-	if s.pk != nil {
-		pkConds := s.buildPKCondition(table)
-		conds = append(conds, pkConds...)
-	}
-
-	conds = append(conds, s.wheres...)
-	return conds
-}
-
-func (s *Session) buildPKCondition(table *TableMeta) []condition {
+func (s *Session) writePKConditions(b *Builder, table *TableMeta, wrote *bool) {
 	if s.pk == nil {
-		return nil
+		return
 	}
-
-	// Composite PK
 	if pk, ok := s.pk.(PK); ok {
-		conds := make([]condition, 0, len(table.PrimaryKey))
 		for i, pkCol := range table.PrimaryKey {
-			if i < len(pk) {
-				var q string
-				if c := table.colByName[pkCol]; c != nil {
-					q = c.eqCond(s.engine.driver)
-				} else {
-					q = quoteIdent(pkCol, s.engine.driver) + " = ?"
-				}
-				conds = append(conds, condition{
-					query: q,
-					args:  []any{pk[i]},
-				})
+			if i >= len(pk) {
+				break
 			}
+			writeWhereSep(b, wrote, false)
+			if c := table.colByName[pkCol]; c != nil {
+				b.WriteString(c.quoted(s.engine.driver))
+			} else {
+				writeQuoteIdent(&b.buf, pkCol, s.engine.driver)
+			}
+			b.WriteString(" = ")
+			b.WriteArg(pk[i])
 		}
-		return conds
+		return
 	}
 
-	// Single PK
+	writeWhereSep(b, wrote, false)
 	if len(table.PrimaryKey) > 0 {
 		pkCol := table.PrimaryKey[0]
-		var q string
 		if c := table.colByName[pkCol]; c != nil {
-			q = c.eqCond(s.engine.driver)
+			b.WriteString(c.quoted(s.engine.driver))
 		} else {
-			q = quoteIdent(pkCol, s.engine.driver) + " = ?"
+			writeQuoteIdent(&b.buf, pkCol, s.engine.driver)
 		}
-		return []condition{{
-			query: q,
-			args:  []any{s.pk},
-		}}
+	} else {
+		writeQuoteIdent(&b.buf, "id", s.engine.driver)
 	}
-
-	// Fallback to "id"
-	return []condition{{
-		query: quoteIdent("id", s.engine.driver) + " = ?",
-		args:  []any{s.pk},
-	}}
+	b.WriteString(" = ")
+	b.WriteArg(s.pk)
 }
 
-// beanFieldConditions generates WHERE conditions from non-zero struct fields.
-// This matches xorm's behavior where Get(&User{Name: "foo"}) generates
-// WHERE name = 'foo'.
-func (s *Session) beanFieldConditions(bean any, table *TableMeta) []condition {
+func (s *Session) writeExplicitWheres(b *Builder, wrote *bool) {
+	for _, c := range s.wheres {
+		writeWhereSep(b, wrote, c.or)
+		if b.driver == "postgres" {
+			writeReplacePlaceholders(&b.buf, c.query, &b.pcount)
+		} else {
+			b.WriteString(c.query)
+		}
+		b.args = append(b.args, c.args...)
+	}
+}
+
+func (s *Session) writeBeanFieldConditions(b *Builder, bean any, table *TableMeta, wrote *bool) {
 	val := reflect.ValueOf(bean)
 	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 	if val.Kind() != reflect.Struct {
-		return nil
+		return
 	}
 
-	var conds []condition
 	for _, col := range table.Columns {
 		if col.IsPrimaryKey || col.IsCreated || col.IsUpdated {
 			continue
@@ -877,13 +862,34 @@ func (s *Session) beanFieldConditions(bean any, table *TableMeta) []condition {
 			v = fv.Interface()
 		}
 
-		conds = append(conds, condition{
-			query: col.eqCond(s.engine.driver),
-			args:  []any{v},
-		})
+		writeWhereSep(b, wrote, false)
+		b.WriteString(col.quoted(s.engine.driver))
+		b.WriteString(" = ")
+		b.WriteArg(v)
 	}
+}
 
-	return conds
+func (s *Session) writeWhere(b *Builder, table *TableMeta, bean any) {
+	wrote := false
+	if s.pk != nil {
+		s.writePKConditions(b, table, &wrote)
+	}
+	if len(s.wheres) > 0 {
+		s.writeExplicitWheres(b, &wrote)
+	}
+	if bean != nil && s.pk == nil && len(s.wheres) == 0 {
+		s.writeBeanFieldConditions(b, bean, table, &wrote)
+	}
+}
+
+func (s *Session) writeWhereOnly(b *Builder, table *TableMeta) {
+	wrote := false
+	if s.pk != nil {
+		s.writePKConditions(b, table, &wrote)
+	}
+	if len(s.wheres) > 0 {
+		s.writeExplicitWheres(b, &wrote)
+	}
 }
 
 func (s *Session) addBeanConditions(bean any, table *TableMeta) {
@@ -1139,13 +1145,10 @@ func (s *Session) scanRow(row *sql.Row, bean any, table *TableMeta) (bool, error
 	}
 
 	n := len(table.Columns)
-	rawVals := make([]any, n)
-	scanDest := make([]any, n)
-	for i := range rawVals {
-		scanDest[i] = &rawVals[i]
-	}
+	sb := acquireScanBuf(n)
+	defer releaseScanBuf(sb)
 
-	err := row.Scan(scanDest...)
+	err := row.Scan(sb.scanDest...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1159,7 +1162,7 @@ func (s *Session) scanRow(row *sql.Row, bean any, table *TableMeta) (bool, error
 	}
 
 	for i, col := range table.Columns {
-		raw := rawVals[i]
+		raw := sb.rawVals[i]
 		if raw == nil {
 			continue
 		}
