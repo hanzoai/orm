@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -270,6 +269,159 @@ func (st *store) createIndex(t *Table, x index) string {
 	}
 	return "CREATE " + kind + " IF NOT EXISTS " + st.quote(x.name) + " ON " + st.table(t.Name) +
 		" (" + st.quoteAll(append([]string{Column}, x.cols...)) + ")"
+}
+
+// validateSchema verifies every declared table, column, primary key, index,
+// and (on Hanzo SQL) schema privilege and forced row-level security invariant
+// in pure read-only mode. It never acquires migration advisory locks, never
+// switches to the owner role via SET ROLE, and never issues DDL.
+func (st *store) validateSchema(ctx context.Context) error {
+	names := make([]string, 0, len(st.tables))
+	for n := range st.tables {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var opts *sql.TxOptions
+	if st.pg {
+		opts = &sql.TxOptions{ReadOnly: true}
+	}
+	return st.primary.TransactionalContext(ctx, opts, func(x *query.Tx) error {
+		if st.pg {
+			var exists, usage bool
+			if err := x.NewQuery(`SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = {:s}),
+				COALESCE((SELECT has_schema_privilege({:m}, oid, 'USAGE') AND has_schema_privilege({:p}, oid, 'USAGE')
+				          FROM pg_namespace WHERE nspname = {:s}), false)`).
+				Bind(query.Params{"s": st.schema, "m": st.member, "p": st.platform}).WithContext(ctx).Row(&exists, &usage); err != nil {
+				return fmt.Errorf("tenant: validate %s: %w", st.schema, err)
+			}
+			if !exists {
+				return fmt.Errorf("%w: schema %s does not exist", ErrSchemaDrift, st.schema)
+			}
+			if !usage {
+				return fmt.Errorf("%w: schema %s lacks USAGE for %s or %s", ErrSchemaDrift, st.schema, st.member, st.platform)
+			}
+		}
+		for _, n := range names {
+			t := st.tables[n]
+			var err error
+			if st.pg {
+				err = st.validateTablePG(ctx, x, t)
+			} else {
+				err = st.validateTableSQLite(ctx, x, t)
+			}
+			if err != nil {
+				return fmt.Errorf("tenant: validate %s: %w", t.Name, err)
+			}
+		}
+		return nil
+	})
+}
+
+func (st *store) validateTableSQLite(ctx context.Context, x *query.Tx, t *Table) error {
+	var n int
+	if err := x.NewQuery(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = {:t}`).
+		Bind(query.Params{"t": t.Name}).WithContext(ctx).Row(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: table %s does not exist", ErrSchemaDrift, t.Name)
+	}
+	type column struct {
+		Name string `db:"name"`
+		PK   int    `db:"pk"`
+	}
+	var cols []column
+	if err := x.NewQuery(`SELECT name, pk FROM pragma_table_info({:t})`).
+		Bind(query.Params{"t": t.Name}).WithContext(ctx).All(&cols); err != nil {
+		return err
+	}
+	have := make(map[string]bool, len(cols))
+	var key []column
+	for _, c := range cols {
+		have[c.Name] = true
+		if c.PK > 0 {
+			key = append(key, c)
+		}
+	}
+	if !have[Column] {
+		return fmt.Errorf("%w: table %s missing column %s", ErrSchemaDrift, t.Name, Column)
+	}
+	for _, f := range t.Fields {
+		if !have[f.Name] {
+			return fmt.Errorf("%w: table %s missing column %s", ErrSchemaDrift, t.Name, f.Name)
+		}
+	}
+	sort.Slice(key, func(i, j int) bool { return key[i].PK < key[j].PK })
+	got := make([]string, len(key))
+	for i, c := range key {
+		got[i] = c.Name
+	}
+	if want := append([]string{Column}, t.Key...); !slices.Equal(got, want) {
+		return fmt.Errorf("%w: primary key is (%s), declared (%s)", ErrSchemaDrift, strings.Join(got, ", "), strings.Join(want, ", "))
+	}
+	var idx []struct {
+		Name string `db:"name"`
+	}
+	if err := x.NewQuery(`SELECT name FROM pragma_index_list({:t})`).
+		Bind(query.Params{"t": t.Name}).WithContext(ctx).All(&idx); err != nil {
+		return err
+	}
+	haveIdx := make(map[string]bool, len(idx))
+	for _, i := range idx {
+		haveIdx[i.Name] = true
+		var first sql.NullString
+		if err := x.NewQuery(`SELECT name FROM pragma_index_info({:i}) ORDER BY seqno LIMIT 1`).
+			Bind(query.Params{"i": i.Name}).WithContext(ctx).Row(&first); err != nil {
+			return fmt.Errorf("index %s: %w", i.Name, err)
+		}
+		if first.String != Column {
+			return fmt.Errorf("%w: index %s does not lead with %s, so its uniqueness or order spans orgs", ErrSchemaDrift, i.Name, Column)
+		}
+	}
+	for _, ix := range t.indexes() {
+		if !haveIdx[ix.name] {
+			return fmt.Errorf("%w: table %s missing index %s", ErrSchemaDrift, t.Name, ix.name)
+		}
+	}
+	return nil
+}
+
+func (st *store) validateTablePG(ctx context.Context, x *query.Tx, t *Table) error {
+	c, err := st.inspect(ctx, x, t)
+	if err != nil {
+		return err
+	}
+	if !c.Exists {
+		return fmt.Errorf("%w: table %s.%s does not exist", ErrSchemaDrift, st.schema, t.Name)
+	}
+	have := map[string]bool{}
+	if c.Columns != "" {
+		for _, col := range strings.Split(c.Columns, ",") {
+			have[col] = true
+		}
+	}
+	if !have[Column] {
+		return fmt.Errorf("%w: table %s.%s missing column %s", ErrSchemaDrift, st.schema, t.Name, Column)
+	}
+	for _, f := range t.Fields {
+		if !have[f.Name] {
+			return fmt.Errorf("%w: table %s.%s missing column %s", ErrSchemaDrift, st.schema, t.Name, f.Name)
+		}
+	}
+	leads := map[string]string{}
+	if c.Leads != "" {
+		for _, l := range strings.Split(c.Leads, ",") {
+			if n, col, ok := strings.Cut(l, ":"); ok {
+				leads[n] = col
+			}
+		}
+	}
+	for _, ix := range t.indexes() {
+		if _, ok := leads[ix.name]; !ok {
+			return fmt.Errorf("%w: table %s.%s missing index %s", ErrSchemaDrift, st.schema, t.Name, ix.name)
+		}
+	}
+	return st.checkPGCatalog(ctx, x, t, c, true)
 }
 
 // migrate brings every declared table to its declaration and proves the
@@ -602,30 +754,42 @@ func (st *store) tablePG(ctx context.Context, x *query.Tx, t *Table) error {
 	return st.provePG(ctx, x, t)
 }
 
-// provePG checks the table as PostgreSQL now has it, after any change.
+// provePG checks the table as Hanzo SQL now has it, after any change.
 func (st *store) provePG(ctx context.Context, x *query.Tx, t *Table) error {
 	c, err := st.inspect(ctx, x, t)
 	if err != nil {
 		return err
 	}
+	return st.checkPGCatalog(ctx, x, t, c, false)
+}
+
+func (st *store) checkPGCatalog(ctx context.Context, x *query.Tx, t *Table, c catalog, drift bool) error {
+	fail := func(format string, args ...any) error {
+		if drift {
+			return fmt.Errorf("%w: "+format, append([]any{ErrSchemaDrift}, args...)...)
+		}
+		return fmt.Errorf(format, args...)
+	}
 	switch {
 	case !c.Exists:
-		return errors.New("table is missing after creating it")
+		return fail("table is missing after creating it")
 	case c.Owner != st.owner:
-		return fmt.Errorf("owned by %s, not %s: its owner can switch row-level security off", c.Owner, st.owner)
+		return fail("owned by %s, not %s: its owner can switch row-level security off", c.Owner, st.owner)
 	case !c.RLS || !c.Forced:
-		return errors.New("row-level security is not enabled and forced")
+		return fail("row-level security is not enabled and forced")
 	case !c.Rights:
-		return fmt.Errorf("%s or %s cannot read and write its rows", st.member, st.platform)
+		return fail("%s or %s cannot read and write its rows", st.member, st.platform)
 	case c.Excess:
-		return errors.New("a role holds TRUNCATE, REFERENCES or TRIGGER on it, or the login or PUBLIC holds a privilege; TRUNCATE ignores row-level security")
+		return fail("a role holds TRUNCATE, REFERENCES or TRIGGER on it, or the login or PUBLIC holds a privilege; TRUNCATE ignores row-level security")
 	}
 	if want := strings.Join(append([]string{Column}, t.Key...), ","); c.Key != want {
-		return fmt.Errorf("primary key is (%s), declared (%s)", c.Key, want)
+		return fail("primary key is (%s), declared (%s)", c.Key, want)
 	}
-	for _, l := range strings.Split(c.Leads, ",") {
-		if n, col, ok := strings.Cut(l, ":"); ok && col != Column {
-			return fmt.Errorf("index %s does not lead with %s, so its uniqueness or order spans orgs", n, Column)
+	if c.Leads != "" {
+		for _, l := range strings.Split(c.Leads, ",") {
+			if n, col, ok := strings.Cut(l, ":"); ok && col != Column {
+				return fail("index %s does not lead with %s, so its uniqueness or order spans orgs", n, Column)
+			}
 		}
 	}
 	pols, err := st.policies(ctx, x, t)
@@ -635,23 +799,24 @@ func (st *store) provePG(ctx context.Context, x *query.Tx, t *Table) error {
 	for pol, sig := range pols {
 		switch {
 		case pol == "":
-			return errors.New("it has a restrictive policy this package did not make")
+			return fail("it has a restrictive policy this package did not make")
 		case pol == "tenant" && sig == st.member+"|"+policyVersion:
 		case pol == "platform" && sig == st.platform+"|"+policyVersion:
 		default:
-			return fmt.Errorf("policy %s is not one this package makes; a permissive policy widens what every role sees", pol)
+			return fail("policy %s is not one this package makes; a permissive policy widens what every role sees", pol)
 		}
 	}
 	if len(pols) != 2 {
-		return errors.New("its tenant and platform policies are not both in place")
+		return fail("its tenant and platform policies are not both in place")
 	}
 	return nil
 }
 
 // roles reads the login, names the three roles it acts as after it, and
 // refuses any arrangement under which a statement could see past row-level
-// security.
-func (st *store) roles(ctx context.Context) error {
+// security. When skipMigrate is true, the login does not need membership in
+// the owner role because validation mode never switches to it or runs DDL.
+func (st *store) roles(ctx context.Context, skipMigrate bool) error {
 	var login string
 	var super, bypass, inherit bool
 	if err := st.primary.NewQuery(`SELECT r.rolname, r.rolsuper, r.rolbypassrls, r.rolinherit
@@ -685,7 +850,7 @@ func (st *store) roles(ctx context.Context) error {
 			return fmt.Errorf("tenant: role %s does not exist; tenant.Provision makes it", r)
 		case rsuper || rbypass:
 			return fmt.Errorf("tenant: role %s is a superuser or has BYPASSRLS", r)
-		case !member:
+		case !member && !(skipMigrate && r == st.owner):
 			return fmt.Errorf("tenant: %s is not a member of %s, so it cannot act as it", login, r)
 		case usage:
 			return fmt.Errorf("tenant: %s inherits the privileges of %s; it must hold them only while acting as it", login, r)

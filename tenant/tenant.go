@@ -78,6 +78,11 @@ var (
 	// provision orm/tenant with a dynamic per-tenant s_<hash> schema instead of a
 	// single shared per-app schema with leading org_id + forced RLS.
 	ErrDynamicTenantSchemaForbidden = errors.New("tenant: dynamic per-tenant s_<hash> schema is forbidden; use a single shared schema with org_id + forced RLS")
+
+	// ErrSchemaDrift is returned by [Open] when [Config.SkipMigrate] is true and
+	// the live database schema is missing a required schema, table, column,
+	// primary key, index, or row-level security invariant.
+	ErrSchemaDrift = errors.New("tenant: schema drift detected while SkipMigrate is set")
 )
 
 // Config opens a DB.
@@ -111,6 +116,17 @@ type Config struct {
 	// Audit records every entry into the platform scope. Unset, the entry is
 	// logged at warning level.
 	Audit func(ctx context.Context, why string)
+
+	// SkipMigrate opens the store in read-only validation mode (matching
+	// CLOUD_SKIP_BOOT_MIGRATE): it verifies that the target schema, every
+	// declared table, column, primary key, and index — plus forced row-level
+	// security policies and role grants on Hanzo SQL ("pgx") — already exist,
+	// without taking migration advisory locks, assuming the owner role via
+	// SET ROLE, or issuing any DDL (CREATE, ALTER, GRANT, or CREATE POLICY).
+	// Serving replicas running under a runtime-only login without DDL privileges
+	// set this to true so a replica stays unready on schema drift instead of
+	// mutating the database.
+	SkipMigrate bool
 }
 
 // DB is a store's tables in one scope: one org's rows — the org each
@@ -186,12 +202,18 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		st.replica = query.NewFromDB(cfg.Replica, driverName(st.pg))
 	}
 	if st.pg {
-		if err := st.roles(ctx); err != nil {
+		if err := st.roles(ctx, cfg.SkipMigrate); err != nil {
 			return nil, err
 		}
 	}
-	if err := st.migrate(ctx); err != nil {
-		return nil, err
+	if cfg.SkipMigrate {
+		if err := st.validateSchema(ctx); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := st.migrate(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return &DB{st: st}, nil
 }
