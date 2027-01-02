@@ -7,7 +7,7 @@ require (
 	github.com/hanzoai/xorm v1.4.5
 	github.com/jackc/pgx/v5 v5.11.0
 	hanzo.ai/dbx v1.17.6
-	hanzo.ai/kv/v10 v10.0.0
+	hanzo.ai/kv v1.0.0
 	hanzo.ai/sqlite v0.5.12
 	lux.network/zap v1.2.13
 )
