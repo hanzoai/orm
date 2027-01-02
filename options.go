@@ -1,6 +1,11 @@
 package orm
 
-import ormdb "hanzo.ai/orm/db"
+import (
+	"encoding/json"
+	"time"
+
+	ormdb "hanzo.ai/orm/db"
+)
 
 // Option configures model registration.
 type Option[T any] interface {
@@ -65,5 +70,16 @@ func WithHome[T any](home ormdb.Home) Option[T] {
 func WithArchive[T any](orgField string) Option[T] {
 	return &optionFunc[T]{fn: func(meta *Meta) {
 		meta.Org = orgField
+	}}
+}
+
+// WithExpiry says when a record of the kind is over. The mover deletes such
+// records for good; they are not archived.
+func WithExpiry[T any](dead func(record *T, now time.Time) bool) Option[T] {
+	return &optionFunc[T]{fn: func(meta *Meta) {
+		meta.Dead = func(data []byte, now time.Time) bool {
+			record := new(T)
+			return json.Unmarshal(data, record) == nil && dead(record, now)
+		}
 	}}
 }

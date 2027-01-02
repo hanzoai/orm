@@ -52,7 +52,12 @@ func OpenSQLite(cfg *ormdb.SQLiteDBConfig) (DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return AdaptDB(sdb), nil
+	st, err := local(cfg.Path)
+	if err != nil {
+		_ = sdb.Close()
+		return nil, err
+	}
+	return adapt(sdb, st), nil
 }
 
 // OpenZap creates an orm.DB backed by Pure Native Binary PQ ZAP (0x82/0x83/0x84).
@@ -90,7 +95,7 @@ func OpenDatastore(cfg *ormdb.ZapConfig) (DB, error) {
 
 // AdaptDB wraps any db.DB to satisfy the root orm.DB interface.
 func AdaptDB(d ormdb.DB) DB {
-	return &dbAdapter{db: d}
+	return adapt(d, configured())
 }
 
 // dbAdapter wraps db.DB to satisfy orm.DB.

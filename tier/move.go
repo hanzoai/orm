@@ -112,6 +112,11 @@ func orgOf(kind string, raw []byte) string {
 
 // Plan measures every kind that may move, largest and least read first.
 func (s *Store) Plan(ctx context.Context) ([]Line, error) {
+	// Reads are measured from the first plan; nothing moves until they have
+	// been measured for MinIdle.
+	if _, err := s.DB.CreateIfAbsent(ctx, s.since(), stamp{At: s.now().Unix()}); err != nil {
+		return nil, err
+	}
 	var since stamp
 	if err := s.DB.Get(ctx, s.since(), &since); err != nil {
 		return nil, err
@@ -176,9 +181,17 @@ func (s *Store) Plan(ctx context.Context) ([]Line, error) {
 	return lines, nil
 }
 
-// Run moves what the plan says is idle, then removes files nothing points at. It
-// returns the plan it followed.
+// Run deletes what is over, moves what is idle, and removes files nothing
+// points at. It returns the plan it followed.
 func (s *Store) Run(ctx context.Context) ([]Line, error) {
+	for _, kind := range db.Expiring() {
+		if _, err := s.Expire(ctx, kind); err != nil {
+			return nil, err
+		}
+	}
+	if s.files == nil {
+		return nil, nil
+	}
 	lines, err := s.Plan(ctx)
 	if err != nil {
 		return nil, err
@@ -263,6 +276,9 @@ func (s *Store) file(ctx context.Context, org, kind string, records map[string][
 	}
 	moved, gone := 0, false
 	for id, doc := range records {
+		if err := s.pace(ctx); err != nil {
+			return moved, err
+		}
 		if time.Since(started) > moveLimit {
 			return moved, errors.New("tier: move took too long")
 		}

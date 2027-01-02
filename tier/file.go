@@ -43,6 +43,9 @@ type File struct {
 // another's.
 
 func (s *Store) seal(ctx context.Context, org string) (cipher.AEAD, error) {
+	if s.files == nil || s.key == nil {
+		return nil, errors.New("tier: no archive is set")
+	}
 	key, err := s.key(ctx, org)
 	if err != nil {
 		return nil, err

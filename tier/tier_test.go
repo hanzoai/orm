@@ -92,13 +92,9 @@ func database(t *testing.T) db.DB {
 
 func open(t *testing.T, d db.DB, files Files) *Store {
 	t.Helper()
-	s, err := New(context.Background(), d, files, func(context.Context, string) ([]byte, error) {
+	return New(d, Stores{Files: files, Key: func(context.Context, string) ([]byte, error) {
 		return make([]byte, 32), nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
+	}})
 }
 
 func put(t *testing.T, s *Store, n int, org string) []db.Key {
@@ -383,5 +379,92 @@ func TestSQLRefusesAnEvent(t *testing.T) {
 	}, nil)
 	if !errors.Is(err, db.ErrHome) {
 		t.Fatalf("transaction: %v", err)
+	}
+}
+
+type session struct {
+	Ends time.Time `json:"ends"`
+}
+
+// Get, Put and Query reach an event's home by themselves.
+func TestEventsGoToTheirHome(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.NewSQLiteDB(&db.SQLiteDBConfig{Path: filepath.Join(t.TempDir(), "events.db"), Events: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := database(t)
+	s := New(sql, Stores{Events: d})
+	key := s.NewKey("click", "c1", 0, nil)
+	if _, err := s.Put(ctx, key, note{Title: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	var got note
+	if err := s.Get(ctx, key, &got); err != nil || got.Title != "a" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if n, err := s.Query("click").Filter("title=", "a").Count(ctx); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if err := sql.Get(ctx, key, &got); !errors.Is(err, db.ErrNoSuchEntity) {
+		t.Fatalf("sql holds the event: %v", err)
+	}
+	if _, err := New(sql, Stores{}).Put(ctx, key, got); !errors.Is(err, db.ErrHome) {
+		t.Fatalf("no datastore: %v", err)
+	}
+}
+
+func TestExpiredRecordsAreDeletedForGood(t *testing.T) {
+	db.Declare("session", db.Spec{Dead: func(raw []byte, now time.Time) bool {
+		var v session
+		return json.Unmarshal(raw, &v) == nil && now.After(v.Ends)
+	}})
+	ctx := context.Background()
+	s := New(database(t), Stores{})
+	over, live := s.NewKey("session", "s1", 0, nil), s.NewKey("session", "s2", 0, nil)
+	for key, ends := range map[db.Key]time.Time{over: old, live: time.Now().Add(time.Hour)} {
+		if _, err := s.Put(ctx, key, session{ends}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := s.Expire(ctx, "session"); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	var got session
+	if err := s.Get(ctx, over, &got); !errors.Is(err, db.ErrNoSuchEntity) {
+		t.Fatalf("over: %v", err)
+	}
+	if err := s.Get(ctx, live, &got); err != nil {
+		t.Fatalf("live: %v", err)
+	}
+}
+
+// An event table moves once: a report changes nothing, and rows are deleted
+// only after every one is in the datastore.
+func TestDrain(t *testing.T) {
+	db.Declare("visit", db.Spec{})
+	ctx := context.Background()
+	sql := database(t)
+	for i := range 250 {
+		row := map[string]string{"createdTime": "2026-01-0" + fmt.Sprint(1+i%3) + "T00:00:00Z"}
+		if _, err := sql.Put(ctx, sql.NewKey("visit", fmt.Sprintf("v%03d", i), 0, nil), row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Declare("visit", db.Spec{Home: db.HomeDatastore})
+	events, err := db.NewSQLiteDB(&db.SQLiteDBConfig{Path: filepath.Join(t.TempDir(), "events.db"), Events: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Drain(ctx, sql, events, "visit", false)
+	if err != nil || r.Complete() || r.Copied != 0 || r.Deleted != 0 || len(r.Days) != 3 {
+		t.Fatalf("report: %v %v", r, err)
+	}
+	r, err = Drain(ctx, sql, events, "visit", true)
+	if err != nil || !r.Complete() || r.Copied != 250 || r.Deleted != 250 {
+		t.Fatalf("apply: %v %v", r, err)
+	}
+	if n, err := sql.Query("visit").Count(ctx); err != nil || n != 0 {
+		t.Fatalf("%d left in sql, %v", n, err)
 	}
 }

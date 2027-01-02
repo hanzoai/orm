@@ -37,6 +37,9 @@ type SQLiteDBConfig struct {
 	EnableVectorSearch bool
 	VectorDimensions   int
 	Namespace          string
+	// Events makes this file the datastore of a developer's machine: it takes
+	// the kinds whose home is the datastore.
+	Events bool
 }
 
 // SQLiteDB implements the DB interface using SQLite.
@@ -371,7 +374,7 @@ func (db *SQLiteDB) Put(ctx context.Context, key Key, src any) (Key, error) {
 	if key == nil {
 		return nil, ErrInvalidKey
 	}
-	if err := Writable(key.Kind()); err != nil {
+	if err := db.writable(key.Kind()); err != nil {
 		return nil, err
 	}
 
@@ -502,9 +505,6 @@ func createIfAbsentArgs(key Key, src any) (string, []any, error) {
 	if id == "" {
 		return "", nil, ErrInvalidKey
 	}
-	if err := Writable(key.Kind()); err != nil {
-		return "", nil, err
-	}
 	data, err := json.Marshal(src)
 	if err != nil {
 		return "", nil, fmt.Errorf("db: failed to marshal entity: %w", err)
@@ -520,6 +520,9 @@ func createIfAbsentArgs(key Key, src any) (string, []any, error) {
 func (db *SQLiteDB) CreateIfAbsent(ctx context.Context, key Key, src any) (bool, error) {
 	id, args, err := createIfAbsentArgs(key, src)
 	if err != nil {
+		return false, err
+	}
+	if err := db.writable(key.Kind()); err != nil {
 		return false, err
 	}
 
@@ -547,6 +550,21 @@ func (db *SQLiteDB) Delete(ctx context.Context, key Key) error {
 		UPDATE _entities SET deleted = 1, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND kind = ?
 	`, key.Encode(), key.Kind())
+	return err
+}
+
+func (db *SQLiteDB) writable(kind string) error {
+	if db.config.Events {
+		return nil
+	}
+	return Writable(kind)
+}
+
+// Purge removes the row.
+func (db *SQLiteDB) Purge(ctx context.Context, key Key) error {
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	_, err := db.writeDB.ExecContext(ctx, `DELETE FROM _entities WHERE id = ? AND kind = ?`, key.Encode(), key.Kind())
 	return err
 }
 
@@ -617,7 +635,7 @@ func (db *SQLiteDB) PutMulti(ctx context.Context, keys []Key, src any) ([]Key, e
 	defer stmt.Close()
 
 	for i, key := range keys {
-		if err := Writable(key.Kind()); err != nil {
+		if err := db.writable(key.Kind()); err != nil {
 			return nil, err
 		}
 		data, err := json.Marshal(srcVal.Index(i).Interface())
@@ -1449,7 +1467,7 @@ func (t *sqliteTransaction) GetForUpdate(key Key, dst any) error {
 }
 
 func (t *sqliteTransaction) Put(key Key, src any) (Key, error) {
-	if err := Writable(key.Kind()); err != nil {
+	if err := t.db.writable(key.Kind()); err != nil {
 		return nil, err
 	}
 	data, err := json.Marshal(src)
@@ -1471,6 +1489,9 @@ func (t *sqliteTransaction) Put(key Key, src any) (Key, error) {
 func (t *sqliteTransaction) CreateIfAbsent(key Key, src any) (bool, error) {
 	id, args, err := createIfAbsentArgs(key, src)
 	if err != nil {
+		return false, err
+	}
+	if err := t.db.writable(key.Kind()); err != nil {
 		return false, err
 	}
 	created, err := createIfAbsentRow(t.tx.QueryRow(createIfAbsentSQL, args...))

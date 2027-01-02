@@ -346,6 +346,9 @@ func (db *PostgresDB) createIfAbsent(ctx context.Context, r runner, key Key, src
 	if err != nil {
 		return false, err
 	}
+	if err := Writable(key.Kind()); err != nil {
+		return false, err
+	}
 	args[3] = string(args[3].([]byte))
 	created, err := createIfAbsentRow(r.QueryRowContext(ctx, db.createIfAbsentSQL(), args...))
 	if err != nil || created {
@@ -368,6 +371,12 @@ func (db *PostgresDB) checkKindMatch(ctx context.Context, q rowQuerier, id, kind
 	default:
 		return nil
 	}
+}
+
+// Purge removes the row.
+func (db *PostgresDB) Purge(ctx context.Context, key Key) error {
+	_, err := db.conn.ExecContext(ctx, `DELETE FROM `+db.table()+` WHERE id = $1 AND kind = $2`, key.Encode(), key.Kind())
+	return err
 }
 
 func (db *PostgresDB) Delete(ctx context.Context, key Key) error {

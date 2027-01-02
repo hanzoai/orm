@@ -586,6 +586,27 @@ func (z *ZapDB) sqlDelete(ctx context.Context, key Key) error {
 	return nil
 }
 
+// Purge removes the row.
+func (z *ZapDB) Purge(ctx context.Context, key Key) error {
+	if z.cfg.Backend != ZapSQL {
+		return errors.New("db: zap: only hanzo/sql purges")
+	}
+	ctx, cancel := context.WithTimeout(ctx, z.cfg.QueryTimeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{
+		"sql":  fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND kind = $2", z.cfg.Collection),
+		"args": []any{key.StringID(), key.Kind()},
+	})
+	status, resp, err := z.call(ctx, "/exec", body)
+	if err != nil {
+		return err
+	}
+	if status != 200 {
+		return refused(status, z.sqlError("purge", status, resp))
+	}
+	return nil
+}
+
 // --- DocumentDB backend ---
 
 func (z *ZapDB) docGet(ctx context.Context, key Key, dst any) error {

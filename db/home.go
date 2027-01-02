@@ -1,11 +1,13 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Home is the one store that holds a kind's records. A cache is never a home.
@@ -22,11 +24,18 @@ var ErrHome = errors.New("db: the kind's home is not sql")
 
 // Spec is where a kind lives. A kind with an Org field may move to the archive
 // when idle; one without never does. Keep lists the fields an archived record
-// still answers queries by.
+// still answers queries by. Dead, when set, says a record is over and may be deleted.
 type Spec struct {
 	Home Home
 	Org  string
 	Keep []string
+	Dead func(data []byte, now time.Time) bool
+}
+
+// Purger is a database that can remove a record for good, where Delete leaves a
+// tombstone.
+type Purger interface {
+	Purge(ctx context.Context, key Key) error
 }
 
 var (
@@ -63,4 +72,37 @@ func Writable(kind string) error {
 		return fmt.Errorf("%w: %q", ErrHome, kind)
 	}
 	return nil
+}
+
+// Declared reports whether any kind has a spec that changes where it lives or
+// how long.
+func Declared() bool {
+	specsMu.RLock()
+	defer specsMu.RUnlock()
+	for _, s := range specs {
+		if s.Home != HomeSQL || s.Org != "" || s.Dead != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Expiring is the kinds with a rule for when a record is over, sorted.
+func Expiring() []string {
+	specsMu.RLock()
+	defer specsMu.RUnlock()
+	kinds := slices.Sorted(maps.Keys(specs))
+	return slices.DeleteFunc(kinds, func(k string) bool { return specs[k].Dead == nil })
+}
+
+// Events reports whether any kind's home is the datastore.
+func Events() bool {
+	specsMu.RLock()
+	defer specsMu.RUnlock()
+	for _, s := range specs {
+		if s.Home == HomeDatastore {
+			return true
+		}
+	}
+	return false
 }

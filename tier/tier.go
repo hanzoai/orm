@@ -43,30 +43,43 @@ type mark struct {
 	Org  string `json:"org"`
 }
 
-// Store is a db.DB whose idle records may be in the archive.
+// Stores are what lies behind the SQL database.
+type Stores struct {
+	Events db.DB // holds the kinds whose home is the datastore
+	Files  Files // holds archive files
+	Key    Key   // seals them
+}
+
+// Store is a db.DB that takes each kind to its home. orm opens one by itself.
 type Store struct {
 	db.DB
-	files Files
-	key   Key
-	now   func() time.Time
+	events db.DB
+	files  Files
+	key    Key
+	now    func() time.Time
+
+	lead func(context.Context) bool // set in the mover
 
 	mu    sync.Mutex
 	used  map[string]int64  // row id of a use stamp → the day it was written
 	name  string            // the last file opened
 	cache map[string][]byte // its records
+	fast  time.Duration     // recent read and write time
+	slow  time.Duration     // the same over a long run
+	times *Store            // whose request times the mover yields to
 }
 
-// New returns a Store over d, filing archives in files, sealed with the key of
-// each organization.
-func New(ctx context.Context, d db.DB, files Files, key Key) (*Store, error) {
-	if d == nil || files == nil || key == nil {
-		return nil, errors.New("tier: a database, files and a key are all required")
+// New returns a Store over d.
+func New(d db.DB, s Stores) *Store {
+	return &Store{DB: d, events: s.Events, files: s.Files, key: s.Key, now: time.Now, used: map[string]int64{}}
+}
+
+// Close closes the database and the event store.
+func (s *Store) Close() error {
+	if s.events != nil {
+		return errors.Join(s.DB.Close(), s.events.Close())
 	}
-	s := &Store{DB: d, files: files, key: key, now: time.Now, used: map[string]int64{}}
-	// Reads are measured from the first time a Store is opened; nothing moves
-	// before they have been measured for MinIdle.
-	_, err := d.CreateIfAbsent(ctx, s.since(), stamp{At: s.now().Unix()})
-	return s, err
+	return s.DB.Close()
 }
 
 type stamp struct {
@@ -173,8 +186,17 @@ func (s *Store) restore(ctx context.Context, tx db.Transaction, key db.Key) erro
 	return err
 }
 
-// Get reads a record, bringing it back first if it is archived.
+// Get reads a record from its kind's home, bringing it back first if it is
+// archived.
 func (s *Store) Get(ctx context.Context, key db.Key, dst any) error {
+	if key != nil && event(key.Kind()) {
+		d, err := s.datastore(key.Kind())
+		if err != nil {
+			return err
+		}
+		return d.Get(ctx, key, dst)
+	}
+	defer s.observe(time.Now())
 	if key != nil && archived(key.Kind()) {
 		if err := s.wake(ctx, key); err != nil {
 			return err
@@ -185,6 +207,13 @@ func (s *Store) Get(ctx context.Context, key db.Key, dst any) error {
 
 // GetMulti is Get for several keys.
 func (s *Store) GetMulti(ctx context.Context, keys []db.Key, dst any) error {
+	if len(keys) > 0 && keys[0] != nil && event(keys[0].Kind()) {
+		d, err := s.datastore(keys[0].Kind())
+		if err != nil {
+			return err
+		}
+		return d.GetMulti(ctx, keys, dst)
+	}
 	for _, key := range keys {
 		if key != nil && archived(key.Kind()) {
 			if err := s.wake(ctx, key); err != nil && !errors.Is(err, db.ErrNoSuchEntity) {
@@ -205,6 +234,9 @@ func (s *Store) Index(kind string, paths []string) error {
 
 // Query reads a kind. Records a read returns are brought back first.
 func (s *Store) Query(kind string) db.Query {
+	if event(kind) && s.events != nil {
+		return s.events.Query(kind)
+	}
 	q := s.DB.Query(kind)
 	if !archived(kind) {
 		return q
@@ -233,7 +265,33 @@ func (t *transaction) wake(ctx context.Context, key db.Key) error {
 	return err
 }
 
+// A write of an event inside a transaction goes to the datastore at once: it is
+// not undone if the transaction is.
+func (t *transaction) Put(key db.Key, src any) (db.Key, error) {
+	if key != nil && event(key.Kind()) {
+		return t.s.Put(t.ctx, key, src)
+	}
+	return t.Transaction.Put(key, src)
+}
+
+func (t *transaction) CreateIfAbsent(key db.Key, src any) (bool, error) {
+	if key != nil && event(key.Kind()) {
+		return t.s.CreateIfAbsent(t.ctx, key, src)
+	}
+	return t.Transaction.CreateIfAbsent(key, src)
+}
+
+func (t *transaction) Delete(key db.Key) error {
+	if key != nil && event(key.Kind()) {
+		return t.s.Delete(t.ctx, key)
+	}
+	return t.Transaction.Delete(key)
+}
+
 func (t *transaction) Get(key db.Key, dst any) error {
+	if key != nil && event(key.Kind()) {
+		return t.s.Get(t.ctx, key, dst)
+	}
 	if key != nil && archived(key.Kind()) {
 		if err := t.wake(t.ctx, key); err != nil {
 			return err
@@ -243,6 +301,9 @@ func (t *transaction) Get(key db.Key, dst any) error {
 }
 
 func (t *transaction) GetForUpdate(key db.Key, dst any) error {
+	if key != nil && event(key.Kind()) {
+		return t.s.Get(t.ctx, key, dst)
+	}
 	if key != nil && archived(key.Kind()) {
 		if err := t.wake(t.ctx, key); err != nil {
 			return err
@@ -252,6 +313,9 @@ func (t *transaction) GetForUpdate(key db.Key, dst any) error {
 }
 
 func (t *transaction) Query(kind string) db.Query {
+	if event(kind) && t.s.events != nil {
+		return t.s.events.Query(kind)
+	}
 	q := t.Transaction.Query(kind)
 	if !archived(kind) {
 		return q
@@ -268,4 +332,51 @@ func kept(kind, field string) bool {
 		return true
 	}
 	return slices.Contains(spec.Keep, field)
+}
+
+func event(kind string) bool { return db.SpecOf(kind).Home == db.HomeDatastore }
+
+// datastore is the event store, or the refusal of a kind that has none.
+func (s *Store) datastore(kind string) (db.DB, error) {
+	if s.events == nil {
+		return nil, fmt.Errorf("%w: %q, and no datastore is set", db.ErrHome, kind)
+	}
+	return s.events, nil
+}
+
+// Put writes a record to its kind's home.
+func (s *Store) Put(ctx context.Context, key db.Key, src any) (db.Key, error) {
+	if key != nil && event(key.Kind()) {
+		d, err := s.datastore(key.Kind())
+		if err != nil {
+			return nil, err
+		}
+		return d.Put(ctx, key, src)
+	}
+	defer s.observe(time.Now())
+	return s.DB.Put(ctx, key, src)
+}
+
+// CreateIfAbsent is Put for a record that must not exist.
+func (s *Store) CreateIfAbsent(ctx context.Context, key db.Key, src any) (bool, error) {
+	if key != nil && event(key.Kind()) {
+		d, err := s.datastore(key.Kind())
+		if err != nil {
+			return false, err
+		}
+		return d.CreateIfAbsent(ctx, key, src)
+	}
+	return s.DB.CreateIfAbsent(ctx, key, src)
+}
+
+// Delete deletes a record in its kind's home.
+func (s *Store) Delete(ctx context.Context, key db.Key) error {
+	if key != nil && event(key.Kind()) {
+		d, err := s.datastore(key.Kind())
+		if err != nil {
+			return err
+		}
+		return d.Delete(ctx, key)
+	}
+	return s.DB.Delete(ctx, key)
 }

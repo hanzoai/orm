@@ -521,15 +521,16 @@ type Meta struct {
 	Kind        string
 	Type        reflect.Type // the concrete struct type T (not *T)
 	StringKey   bool
-	ParentFn    func(DB) Key      // optional parent key factory
-	InitFn      func(DB, any)     // optional custom init
-	DefaultsFn  func(any)         // optional custom defaults
-	Defaults    map[string]string // field name → default value from tags
-	Serialized  map[string]string // JSON field name → underscore field name
-	Indexes     []string          // JSON paths of fields tagged orm:"index"
-	CacheConfig *CacheConfig      // per-model cache settings (nil = use global)
-	Home        ormdb.Home        // the store that holds the kind
-	Org         string            // set when idle records may be archived
+	ParentFn    func(DB) Key                 // optional parent key factory
+	InitFn      func(DB, any)                // optional custom init
+	DefaultsFn  func(any)                    // optional custom defaults
+	Defaults    map[string]string            // field name → default value from tags
+	Serialized  map[string]string            // JSON field name → underscore field name
+	Indexes     []string                     // JSON paths of fields tagged orm:"index"
+	CacheConfig *CacheConfig                 // per-model cache settings (nil = use global)
+	Home        ormdb.Home                   // the store that holds the kind
+	Org         string                       // set when idle records may be archived
+	Dead        func([]byte, time.Time) bool // says a record is over
 
 	parsedDefaults   []parsedDefault
 	serializedFields []serializedField
@@ -581,7 +582,7 @@ func Register[T any](kind string, opts ...Option[T]) {
 		panic(fmt.Sprintf("orm: kind %q already registered by type %v", kind, existing.Type))
 	}
 
-	ormdb.Declare(kind, ormdb.Spec{Home: meta.Home, Org: meta.Org, Keep: meta.Indexes})
+	ormdb.Declare(kind, ormdb.Spec{Home: meta.Home, Org: meta.Org, Keep: meta.Indexes, Dead: meta.Dead})
 
 	nextKind := maps.Clone(curKind)
 	nextKind[kind] = meta

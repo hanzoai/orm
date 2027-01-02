@@ -238,14 +238,15 @@ of a type without a tag is refused; a new type takes a new tag.
 service's SQLite file, KV is `MemoryCache`, blobs are `<name>.blobs/<sha256>`.
 `zap://` returns `ErrNoCluster`; cluster programs pass their stores to `NewPlanner`.
 
-### Homes and the archive
-A kind has one home (`db.Home`: sql, datastore, s3; KV only caches). SQL refuses
-a write of a kind homed elsewhere (`db.ErrHome`); `orm.WithHome` declares it.
-`orm.WithArchive(orgField)` lets idle records move: `tier.New(ctx, db, files,
-key)` is a `db.DB` that keeps a short row (indexed fields, org, file, sha256)
-and brings the record back on read. Filtering a field it does not keep is
-`tier.ErrArchived`. `Store.Run` measures and moves; `Store.Forget(org)` deletes.
-Every program reading such a kind must use a `Store`.
+### Homes, expiry and the archive
+A kind has one home (`db.Home`; KV only caches). Declare with `orm.WithHome`,
+`orm.WithExpiry` (deleted for good) or `orm.WithArchive(orgField)` (idle records
+move to sealed files and return on read). A service calls `orm.SetStores` once
+and every opened DB routes Get, Put and Query itself (`tier.Store`, internal).
+`orm.Maintain(ctx, db, lead)` runs the mover on the lease holder. Events live in
+`db.NewEvents(datastore)`, or `<name>.events.db` beside SQLite; they are not
+transactional. Archive files go to a folder or `orm/s3`. `cmd/drain` moves an
+event kind out of SQL once; it only reports without `-apply`.
 
 ### Context Propagation
 - All CRUD methods have context variants: `CreateCtx(ctx)`, `UpdateCtx(ctx)`, `DeleteCtx(ctx)`, `PutCtx(ctx)`
