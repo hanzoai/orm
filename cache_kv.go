@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	kv "github.com/hanzokv/go/v9"
+	kv "hanzo.ai/kv/v10"
 )
 
 const (
@@ -35,7 +35,7 @@ end
 return 1
 `)
 
-// KVCache is a Hanzo KV-backed cache layer using github.com/hanzokv/go/v9.
+// KVCache is a Hanzo KV-backed cache layer using hanzo.ai/kv/v10.
 type KVCache struct {
 	client        *kv.Client
 	prefix        string

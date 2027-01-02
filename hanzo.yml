@@ -12,42 +12,54 @@ test:
   - name: build
     run: |
       set -e
-      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*"
-      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*"
+      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
+      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
       FORGE_TOK="${HANZO_API_TOKEN:-${GIT_AUTH_TOKEN:-${PACKAGE_TOKEN:-${GITHUB_TOKEN:-}}}}"
       if [ -n "$FORGE_TOK" ]; then
-        export GIT_CONFIG_COUNT=2 \
+        export GIT_CONFIG_COUNT=4 \
           GIT_CONFIG_KEY_0="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
-          GIT_CONFIG_VALUE_0="https://github.com/hanzokv/go.git" \
+          GIT_CONFIG_VALUE_0="https://git.hanzo.ai/hanzoai/kv.git" \
           GIT_CONFIG_KEY_1="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
-          GIT_CONFIG_VALUE_1="https://github.com/hanzokv/go"
+          GIT_CONFIG_VALUE_1="https://git.hanzo.ai/hanzoai/kv" \
+          GIT_CONFIG_KEY_2="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
+          GIT_CONFIG_VALUE_2="https://github.com/hanzoai/kv.git" \
+          GIT_CONFIG_KEY_3="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
+          GIT_CONFIG_VALUE_3="https://github.com/hanzoai/kv"
       fi
       go build ./... && (cd replicated && go build ./...)
   - name: test
     run: |
       set -e
-      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*"
-      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*"
+      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
+      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
       FORGE_TOK="${HANZO_API_TOKEN:-${GIT_AUTH_TOKEN:-${PACKAGE_TOKEN:-${GITHUB_TOKEN:-}}}}"
       if [ -n "$FORGE_TOK" ]; then
-        export GIT_CONFIG_COUNT=2 \
+        export GIT_CONFIG_COUNT=4 \
           GIT_CONFIG_KEY_0="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
-          GIT_CONFIG_VALUE_0="https://github.com/hanzokv/go.git" \
+          GIT_CONFIG_VALUE_0="https://git.hanzo.ai/hanzoai/kv.git" \
           GIT_CONFIG_KEY_1="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
-          GIT_CONFIG_VALUE_1="https://github.com/hanzokv/go"
+          GIT_CONFIG_VALUE_1="https://git.hanzo.ai/hanzoai/kv" \
+          GIT_CONFIG_KEY_2="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
+          GIT_CONFIG_VALUE_2="https://github.com/hanzoai/kv.git" \
+          GIT_CONFIG_KEY_3="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
+          GIT_CONFIG_VALUE_3="https://github.com/hanzoai/kv"
       fi
       go test -count=1 ./... && (cd replicated && go test -count=1 ./...)
   - name: bench
     run: |
       set -e
-      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*"
-      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*"
+      export GOPRIVATE="${GOPRIVATE:+$GOPRIVATE,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
+      export GONOSUMDB="${GONOSUMDB:+$GONOSUMDB,}github.com/hanzokv/*,hanzo.ai/kv,hanzo.ai/kv/*"
       FORGE_TOK="${HANZO_API_TOKEN:-${GIT_AUTH_TOKEN:-${PACKAGE_TOKEN:-${GITHUB_TOKEN:-}}}}"
       if [ -n "$FORGE_TOK" ]; then
-        export GIT_CONFIG_COUNT=2 \
+        export GIT_CONFIG_COUNT=4 \
           GIT_CONFIG_KEY_0="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
-          GIT_CONFIG_VALUE_0="https://github.com/hanzokv/go.git" \
+          GIT_CONFIG_VALUE_0="https://git.hanzo.ai/hanzoai/kv.git" \
           GIT_CONFIG_KEY_1="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
-          GIT_CONFIG_VALUE_1="https://github.com/hanzokv/go"
+          GIT_CONFIG_VALUE_1="https://git.hanzo.ai/hanzoai/kv" \
+          GIT_CONFIG_KEY_2="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.git.insteadOf" \
+          GIT_CONFIG_VALUE_2="https://github.com/hanzoai/kv.git" \
+          GIT_CONFIG_KEY_3="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
+          GIT_CONFIG_VALUE_3="https://github.com/hanzoai/kv"
       fi
       go test -run=^$ -bench='Benchmark(MemoryCache|Coalescer|Hydrate|QueryAndGate|Put_64Writers|BlobCache)' -benchtime=50ms -benchmem . ./hydrate
