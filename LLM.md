@@ -238,6 +238,15 @@ of a type without a tag is refused; a new type takes a new tag.
 service's SQLite file, KV is `MemoryCache`, blobs are `<name>.blobs/<sha256>`.
 `zap://` returns `ErrNoCluster`; cluster programs pass their stores to `NewPlanner`.
 
+### Homes and the archive
+A kind has one home (`db.Home`: sql, datastore, s3; KV only caches). SQL refuses
+a write of a kind homed elsewhere (`db.ErrHome`); `orm.WithHome` declares it.
+`orm.WithArchive(orgField)` lets idle records move: `tier.New(ctx, db, files,
+key)` is a `db.DB` that keeps a short row (indexed fields, org, file, sha256)
+and brings the record back on read. Filtering a field it does not keep is
+`tier.ErrArchived`. `Store.Run` measures and moves; `Store.Forget(org)` deletes.
+Every program reading such a kind must use a `Store`.
+
 ### Context Propagation
 - All CRUD methods have context variants: `CreateCtx(ctx)`, `UpdateCtx(ctx)`, `DeleteCtx(ctx)`, `PutCtx(ctx)`
 - No-arg methods delegate to `*Ctx(context.Background())`
