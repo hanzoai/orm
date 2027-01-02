@@ -56,7 +56,6 @@ orm/
 │   ├── val.go          Validator, CheckContext, CheckString, ValidatePassword
 │   └── errors.go       Error, FieldError, NewError, NewFieldError
 └── internal/           Utility packages (zero external deps)
-    ├── json/           JSON encode/decode helpers, NDJSON iterator
     └── reflect/        IsPtrSlice, SetField, FieldNames, IsZero, CopyStruct
 ```
 
