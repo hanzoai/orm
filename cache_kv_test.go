@@ -15,7 +15,7 @@ func TestKVOptionsFromConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("kvOptionsFromConfig(host:port): %v", err)
 		}
-		if opts.Addr != "127.0.0.1:6379" || opts.Password != "pw" || opts.DB != 2 || opts.PoolSize != 10 {
+		if opts.Addr != "127.0.0.1:6379" || opts.Password != "pw" || opts.DB != 2 || opts.PoolSize != defaultKVPoolSize {
 			t.Fatalf("unexpected opts: %+v", opts)
 		}
 	})
