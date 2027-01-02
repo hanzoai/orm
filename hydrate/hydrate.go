@@ -6,9 +6,25 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"hanzo.ai/orm/db"
 )
 
 const DefaultKVTTL = 5 * time.Minute
+
+// A value lives in KV as long as it has already gone unchanged, within these:
+// one that changes often is held briefly, a settled one for longer.
+const (
+	minKVTTL = 10 * time.Second
+	maxKVTTL = time.Hour
+)
+
+func age(updated time.Time) time.Duration {
+	if updated.IsZero() {
+		return DefaultKVTTL
+	}
+	return min(max(time.Since(updated), minKVTTL), maxKVTTL)
+}
 
 // kvPrefix names the binary record form, so no entry of another form is read.
 const kvPrefix = "zap:"
@@ -79,7 +95,6 @@ type ReadOpts struct {
 // WriteOpts controls KV write-through and Datastore sink behavior on Put.
 type WriteOpts struct {
 	KVTTL            time.Duration // Override TTL for versioned KV write-through.
-	SkipKV           bool          // Skip KV write-through after SQL commit.
 	DatastoreKind    string        // Optional Datastore sink kind (defaults to kind).
 	SkipDatastore    bool          // Skip Datastore append after SQL commit.
 	AsyncDatastore   bool          // Dispatch Datastore.Append asynchronously after SQL commit.
@@ -113,10 +128,6 @@ type Planner struct {
 
 // NewPlanner constructs a 4-tier Planner with sensible defaults.
 func NewPlanner(cfg PlannerConfig) *Planner {
-	kvTTL := cfg.DefaultKVTTL
-	if kvTTL <= 0 {
-		kvTTL = DefaultKVTTL
-	}
 	workers := cfg.DefaultBlobWorkers
 	if workers <= 0 {
 		workers = defaultBlobConcurrency
@@ -131,7 +142,7 @@ func NewPlanner(cfg PlannerConfig) *Planner {
 		ds:                 cfg.Datastore,
 		blobs:              cfg.Blobs,
 		blobCache:          blobCache,
-		defaultKVTTL:       kvTTL,
+		defaultKVTTL:       cfg.DefaultKVTTL,
 		defaultBlobWorkers: workers,
 	}
 }
@@ -186,6 +197,10 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 		return nil, nil
 	}
 
+	if db.SpecOf(kind).Home == db.HomeDatastore {
+		return p.events(ctx, kind, uniqueIDs)
+	}
+
 	records := make(map[string]Record, len(uniqueIDs))
 	bypassKV := opts.StrongConsistency || shape.RequiresDirectSQL()
 
@@ -228,6 +243,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 			return nil, err
 		}
 		writeBack := p.kv != nil && !opts.SkipKVWriteBack && !shape.RequiresDirectSQL()
+		var shortest time.Duration // KV life of the batch
 		var toCache map[string]VersionedBytes
 		if writeBack && len(sqlHits) > 0 {
 			toCache = make(map[string]VersionedBytes, len(sqlHits))
@@ -242,6 +258,9 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 				kvRec := rec
 				kvRec.Blobs = nil
 				if raw, encErr := Encode(kvRec); encErr == nil {
+					if life := p.ttl(rec.UpdatedAt); shortest == 0 || life < shortest {
+						shortest = life
+					}
 					toCache[id] = VersionedBytes{
 						Version: rec.Version,
 						Fence:   rec.Fence,
@@ -253,7 +272,7 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 		if len(toCache) > 0 {
 			ttl := opts.KVTTL
 			if ttl <= 0 {
-				ttl = p.defaultKVTTL
+				ttl = shortest
 			}
 			_ = p.kv.SetBatchVersioned(ctx, kvPrefix+kind, toCache, ttl)
 		}
@@ -294,6 +313,25 @@ func (p *Planner) GetBatch(ctx context.Context, kind string, shape Shape, ids []
 		}
 	}
 
+	return out, nil
+}
+
+// events reads a kind whose home is the datastore.
+func (p *Planner) events(ctx context.Context, kind string, ids []string) ([]Record, error) {
+	if p.ds == nil {
+		return nil, ErrNilDatastore
+	}
+	hits, err := p.ds.GetBatch(ctx, kind, ids)
+	if err != nil {
+		return nil, err
+	}
+	var out []Record
+	for _, id := range ids {
+		if rec, ok := hits[id]; ok {
+			rec.Tier = TierDatastore
+			out = append(out, rec)
+		}
+	}
 	return out, nil
 }
 
@@ -411,12 +449,32 @@ func (p *Planner) QueryAndGate(ctx context.Context, dsQuery Query, org, channel,
 	return permitted, nil
 }
 
+// ttl is the KV life of a value last changed at updated. A configured default
+// overrides it.
+func (p *Planner) ttl(updated time.Time) time.Duration {
+	if p.defaultKVTTL > 0 {
+		return p.defaultKVTTL
+	}
+	return age(updated)
+}
+
 // Put executes the safe 4-tier write order:
 //  1. Write inline Blobs to content-addressed S3 first (populates BlobRefs, warms BlobCache).
 //  2. Commit to authoritative ACID SQL, obtaining a monotonic version.
 //  3. Write version-gated bytes to KV (never overwrites a newer version).
 //  4. Append to Datastore synchronously or asynchronously per opts.
 func (p *Planner) Put(ctx context.Context, kind string, rec Record, opts WriteOpts) (uint64, error) {
+	// A kind whose home is the datastore is appended there and written nowhere
+	// else. It has no version.
+	if db.SpecOf(kind).Home == db.HomeDatastore {
+		if p.ds == nil {
+			return 0, ErrNilDatastore
+		}
+		if opts.DatastoreKind != "" {
+			kind = opts.DatastoreKind
+		}
+		return 0, p.ds.Append(ctx, kind, []Record{rec})
+	}
 	if p.sql == nil {
 		return 0, ErrNilSQL
 	}
@@ -468,14 +526,14 @@ func (p *Planner) Put(ctx context.Context, kind string, rec Record, opts WriteOp
 	sqlRec.Version = ver
 
 	// Stage 3: Version-gated KV write-through.
-	if p.kv != nil && !opts.SkipKV {
+	if p.kv != nil {
 		raw, encErr := Encode(sqlRec)
 		if encErr != nil {
 			return ver, encErr
 		}
 		ttl := opts.KVTTL
 		if ttl <= 0 {
-			ttl = p.defaultKVTTL
+			ttl = p.ttl(outRec.UpdatedAt)
 		}
 		items := map[string]VersionedBytes{
 			outRec.ID: {

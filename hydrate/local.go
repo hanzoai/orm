@@ -148,6 +148,9 @@ func (s localSQL) GateConsent(ctx context.Context, org, channel, purpose string,
 }
 
 func (s localSQL) Put(ctx context.Context, kind string, rec Record) (uint64, error) {
+	if err := db.Writable(kind); err != nil {
+		return 0, err
+	}
 	tx, err := s.write.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"hanzo.ai/orm/db"
 )
 
 // One contract, run against each address Open takes. A form that cannot be
@@ -88,6 +91,37 @@ func TestOpenRefusesOtherAddresses(t *testing.T) {
 	for _, addr := range []string{"", ":memory:", "http://x"} {
 		if _, err := Open(addr); !errors.Is(err, ErrAddress) {
 			t.Errorf("%q: %v", addr, err)
+		}
+	}
+}
+
+// An event is written to the datastore and read from it, and sql refuses it.
+func TestEventsHaveOneHome(t *testing.T) {
+	db.Declare("signups", db.Spec{Home: db.HomeDatastore})
+	p, err := Open(filepath.Join(t.TempDir(), "iam.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	ctx := context.Background()
+	if _, err := p.Put(ctx, "signups", Record{ID: "e1", Org: "hanzo"}, WriteOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := p.Get(ctx, "signups", ShapeEvent, "e1", ReadOpts{})
+	if err != nil || !ok || got.Tier != TierDatastore {
+		t.Fatalf("%+v %v %v", got, ok, err)
+	}
+	if _, err := p.sql.Put(ctx, "signups", Record{ID: "e1"}); !errors.Is(err, db.ErrHome) {
+		t.Fatalf("sql: %v", err)
+	}
+}
+
+func TestKVLifeFollowsAge(t *testing.T) {
+	for _, c := range []struct {
+		ago, want time.Duration
+	}{{0, minKVTTL}, {48 * time.Hour, maxKVTTL}} {
+		if got := age(time.Now().Add(-c.ago)); got != c.want {
+			t.Errorf("unchanged for %v: %v, want %v", c.ago, got, c.want)
 		}
 	}
 }
