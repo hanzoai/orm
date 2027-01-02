@@ -102,10 +102,6 @@ func adaptSQLite(conn *sql.DB) (*SQLiteDB, error) {
 	return db, nil
 }
 
-// Pools are the store's connections, for tables a caller keeps in the same file:
-// reads use the first, writes the second.
-func (db *SQLiteDB) Pools() (read, write *sql.DB) { return db.readDB, db.writeDB }
-
 // NewSQLiteDB creates a new SQLite database connection.
 // memoryStores numbers the ":memory:" stores of this process, one database each.
 var memoryStores atomic.Int64

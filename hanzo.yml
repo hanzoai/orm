@@ -62,4 +62,4 @@ test:
           GIT_CONFIG_KEY_3="url.https://x:${FORGE_TOK}@factory.hanzo.ai/hanzoai/kv.insteadOf" \
           GIT_CONFIG_VALUE_3="https://github.com/hanzoai/kv"
       fi
-      go test -run=^$ -bench='Benchmark(MemoryCache|Coalescer|Hydrate|QueryAndGate|Put_64Writers|BlobCache)' -benchtime=50ms -benchmem . ./hydrate
+      go test -run=^$ -bench='Benchmark(MemoryCache|Coalescer)' -benchtime=50ms -benchmem .

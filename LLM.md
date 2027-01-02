@@ -229,15 +229,6 @@ gone; the one name is `AdaptSQL`. Close is a no-op on both: the pool is the call
   `db.OpenNamespace` sets it from the namespace whose file it is opening; a
   single-database deployment leaves it empty.
 
-### Hydrate records
-`hydrate/record.go` is the one form of a record outside SQL: a ZAP message with
-sorted, tagged field values. The planner keys KV entries `zap:<kind>`. A field
-of a type without a tag is refused; a new type takes a new tag.
-
-`hydrate.Open(path)` is the local form: SQL and Datastore are tables in the
-service's SQLite file, KV is `MemoryCache`, blobs are `<name>.blobs/<sha256>`.
-`zap://` returns `ErrNoCluster`; cluster programs pass their stores to `NewPlanner`.
-
 ### Homes, expiry and the archive
 A kind has one home (`db.Home`; KV only caches). A service calls
 `orm.SetStores` once; every opened DB then routes Get, Put and Query
