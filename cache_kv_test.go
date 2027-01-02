@@ -51,20 +51,20 @@ func TestKVOptionsFromConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("zap+pq URL routed through kv.ParseURL", func(t *testing.T) {
+	t.Run("zap URL routed through kv.ParseURL", func(t *testing.T) {
 		opts, err := kvOptionsFromConfig(KVCacheConfig{
-			Addr:     "zap+pq://127.0.0.1:9182/2",
+			Addr:     "zap://127.0.0.1:9999/2",
 			Password: "secret",
 			PoolSize: 24,
 		})
 		if err == nil {
-			if opts.Addr != "127.0.0.1:9182" || opts.DB != 2 || opts.Password != "secret" || opts.PoolSize != 24 {
+			if opts.Addr != "127.0.0.1:9999" || opts.DB != 2 || opts.Password != "secret" || opts.PoolSize != 24 {
 				t.Fatalf("unexpected ZAP opts: %+v", opts)
 			}
 			return
 		}
 		if !strings.Contains(err.Error(), "invalid URL scheme") {
-			t.Fatalf("unexpected error for zap+pq URL: %v", err)
+			t.Fatalf("unexpected error for zap URL: %v", err)
 		}
 	})
 }

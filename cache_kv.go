@@ -17,8 +17,8 @@ type KVCache struct {
 var _ CacheLayer = (*KVCache)(nil)
 
 // KVCacheConfig configures the Hanzo KV cache backend. Addr may be either a
-// host:port pair or a full KV URL (e.g. zap+pq://127.0.0.1:9182,
-// zap+purepq://127.0.0.1:9182, kv://host:6379/0, kvs://host:6379/0).
+// host:port pair or a full KV URL (e.g. zap://kv.zt, zap://127.0.0.1:9999,
+// kv://host:6379/0, kvs://host:6379/0).
 type KVCacheConfig struct {
 	Addr     string
 	Password string

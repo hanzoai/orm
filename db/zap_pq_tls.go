@@ -23,7 +23,7 @@ import (
 var (
 	// ErrZapHTTPForbidden is returned fail-closed when a legacy ZAP-HTTP/1.0
 	// scheme (zap-http://, zap+http://, zaphttp://, etc.) is configured.
-	ErrZapHTTPForbidden = errors.New("db: legacy ZAP-HTTP/1.0 scheme is forbidden; use Pure Native Binary PQ ZAP (zap+pq://)")
+	ErrZapHTTPForbidden = errors.New("db: legacy ZAP-HTTP/1.0 scheme is forbidden; use Pure Native Binary PQ ZAP (zap://)")
 
 	// ErrPurePQRequired is returned fail-closed when Pure-PQ mTLS 1.3 TLS
 	// credentials are missing, partial, non-ML-DSA, or the config/peer violates
